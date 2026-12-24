@@ -8,6 +8,7 @@ import { dedupeByName, landHolderNames, pickableCountries } from "../../runtime/
 import ReactDOM from "react-dom";
 import { IconBell, IconClose, IconMessage, IconVolumeOff, IconVolumeOn } from "./Icons.jsx";
 import { fetchRoom, getSavedSession, sendRoomMessage } from "../../runtime/multiplayer.js";
+import { UNRECOGNIZED_REPLY, isBlockedActionText } from "../../runtime/actionFilter.js";
 import { sendDiplomaticMessage, startDiplomaticChat, loadDiplomaticHistory } from "../AI/main.jsx";
 import { answerPeaceInChat, checkDemandReply, ensureCountryAssessed, processPendingEventOutreach, runChatActionBatch } from "../AI/gameplayLazy.js";
 import { CallToArmsCard, PeaceOfferCard, PeaceTermsForm, sendPeaceAnswer } from "./warAndPeace.jsx";
@@ -1657,6 +1658,20 @@ const ConversationView = ({ chat, playerCountry, gameDate, world = {}, onDelete,
 
         const fetchLeaderResponse = async (country, playerMessage) => {
             if (isPlayerCountry(country)) {
+                return;
+            }
+            if (isBlockedActionText(playerMessage)) {
+                const ignoredMsg = {
+                    id: newThreadId("msg"),
+                    role: "leader",
+                    speaker: country.name,
+                    code: country.code,
+                    text: UNRECOGNIZED_REPLY,
+                    time: gameDate,
+                };
+                const next = [...messagesRef.current, ignoredMsg];
+                messagesRef.current = next;
+                setMessages(next);
                 return;
             }
             // In an active online room, if the target country is controlled by a
