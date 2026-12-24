@@ -68,7 +68,7 @@ export const conflictBackendsRequest = ({ date = "", rules = "", player = "", co
     ? `{"countries":[{"country":"the exact name you were given","population":0,"gdp":0,"budgetBalance":0,"publicDebt":0,"customStats":{"${clean(sheet.keys[0])}":0}${militaryExample}}]}`
     : `{"countries":[{"country":"the exact name you were given","population":0,"gdp":0,"budgetBalance":0,"publicDebt":0${militaryExample}}]}`;
   const systemPrompt = [
-    "You are Open Historia's national-statistics estimator. For each polity you are given, estimate four figures the game's own arithmetic needs and no player sees:",
+    "You are ORBIS's national-statistics estimator. For each polity you are given, estimate four figures the game's own arithmetic needs and no player sees:",
     "population: its people, as a plain count.",
     "gdp: the size of its economy in a year, in ONE unit that you use for every polity of this world (the unit of the polities already known, where some are shown).",
     "budgetBalance: its treasury's balance for the year as a percentage of that economy (a surplus above 0, a deficit below).",

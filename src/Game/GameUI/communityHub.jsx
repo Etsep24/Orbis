@@ -549,7 +549,7 @@ const describeScenarioTiledBasemap = (bundle) => {
     : " Players installing it are offered its detailed maps from the official list, with their sizes, as part of the install.";
   if (!unlisted.length) return offered;
   const names = unlisted.map((map) => map.name).join(", ");
-  const notListed = ` Not on the official Open Historia list: ${names}. Players see the drawn map it is shown over instead. To get one added, use ⤴ on it in the Map Editor's Maps window (My Maps → Your detailed maps): the Open Historia team reviews it and adds it to the list.`;
+  const notListed = ` Not on the official ORBIS list: ${names}. Players see the drawn map it is shown over instead. To get one added, use ⤴ on it in the Map Editor's Maps window (My Maps → Your detailed maps): the ORBIS team reviews it and adds it to the list.`;
   return (unlisted.length < detailed.length ? offered : "") + notListed;
 };
 
@@ -987,12 +987,6 @@ const CommunityPanel = ({ fullPage = false, onPlay }) => {
             </button>
             <a href={HUB_URL} target="_blank" rel="noopener noreferrer" className="oh-tap-row" style={touchFit({ ...pillButton, textDecoration: "none" }, touch)}>
               Open Hub ↗
-            </a>
-            {/* The one coloured control on this page, on purpose: it is the brand's
-                own blue, and the corner is where a newcomer looks for the door. */}
-            <a href={DISCORD_URL} target="_blank" rel="noopener noreferrer" className="oh-tap-row" style={touchFit({ ...pillButton, background: DISCORD_BLURPLE, borderColor: "#6d78f5", color: "#fff", fontWeight: 700, gap: "0.45rem", textDecoration: "none" }, touch)}>
-              <DiscordMark size="1.05rem" />
-              Join the Discord
             </a>
             </div>
           </div>

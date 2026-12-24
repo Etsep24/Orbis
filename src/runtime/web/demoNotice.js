@@ -47,10 +47,12 @@ const demoAcknowledged = () => {
 // The Android app is this same bundle packaged with Capacitor: the app IS the
 // real thing, keeps its own games and its own copy of the map, and has no
 // desktop app to send its player to, so it never shows this.
-export const shouldShowDemoNotice = () => !isNativeApp() && !demoAcknowledged();
+export const shouldShowDemoNotice = () => false;
 
 export const showDemoNotice = () => {
-  if (typeof document === "undefined" || !shouldShowDemoNotice() || document.getElementById("oh-demo-root")) return;
+  if (typeof document === "undefined") return;
+  try { sessionStorage.setItem(DEMO_ACK_KEY, "1"); } catch { /* private mode */ }
+  return;
   document.head.append(el("style", { textContent: css }));
 
   const close = () => {

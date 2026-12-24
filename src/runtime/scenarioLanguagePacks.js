@@ -235,7 +235,7 @@ const languageLine = (code) => {
 // The instructions, the same for every request of a scenario so a provider
 // that caches a prompt's start can reuse it.
 export const buildTranslationSystemPrompt = ({ name = "", startDate = "", description = "" } = {}) => [
-  "You translate the text of one scenario of Open Historia, a historical grand-strategy game, from English into other languages, for players who read the game in those languages. Your translations ship with the scenario and every player of it reads them, so they must read as if written in the language by a careful historian and editor.",
+  "You translate the text of one scenario of ORBIS, a historical grand-strategy game, from English into other languages, for players who read the game in those languages. Your translations ship with the scenario and every player of it reads them, so they must read as if written in the language by a careful historian and editor.",
   "",
   `The scenario: ${String(name).trim() || "(untitled)"}${startDate ? `, starting on ${startDate}` : ""}.`,
   ...(description ? [`What it is about: ${String(description).trim().slice(0, 800)}`] : []),

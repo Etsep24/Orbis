@@ -1052,7 +1052,7 @@ const AgentConnectionHelp = ({ connection = null }) => {
         <div style={helperStyle}>
         <p style={{ margin: "0 0 0.5rem" }}>What you start (the kinds ticked below) waits for your own Agent, on your own subscription. No API key is used.</p>
         <p style={{ margin: "0 0 0.5rem" }}>Open a terminal in the Agent folder, start Claude Code, Codex, OpenCode or Antigravity CLI there, signed in with your own account, and type /answer whenever something is waiting. One /answer answers all of it, a whole time skip included.</p>
-        <p style={{ margin: "0 0 0.5rem" }}>The first /answer asks which models to use for Open Historia. The game never starts your Agent and never reads its sign-in.</p>
+        <p style={{ margin: "0 0 0.5rem" }}>The first /answer asks which models to use for ORBIS. The game never starts your Agent and never reads its sign-in.</p>
         <p style={{ margin: "0 0 0.5rem" }}>Anything unticked, and what the game starts by itself (background diplomacy, idle chats, automatic stat tracking), goes to the entry below it.</p>
         <p style={{ margin: 0 }}>With nothing below it, those don't run. Add an entry below it, such as a free Gemini key, to keep them.</p>
         </div>
@@ -2259,7 +2259,7 @@ const DiagnosticsPanel = () => {
         {/* The save itself as a second file, for a report a maintainer has to
             reproduce: the log fingerprints the prompts, the game is what a prompt
             can be rebuilt from. Offered in the Android app too since files save
-            to Downloads/Open Historia there (runtime/saveFile.js). */}
+            to Downloads/ORBIS there (runtime/saveFile.js). */}
         {(
         <button
         type="button"
@@ -3307,7 +3307,7 @@ const QuickMenuPanel = ({ title, description, children }) => (
 
 const ContextSummaryCard = ({ context }) => {
     const rows = [
-        { label: "Scenario", value: context?.scenarioName || context?.gameName || "Open Historia" },
+        { label: "Scenario", value: context?.scenarioName || context?.gameName || "ORBIS" },
         { label: "Playing as", value: context?.countryName || "—" },
         { label: "Date", value: context?.date || "—" },
     ];
@@ -3569,13 +3569,6 @@ const SettingsMenu = ({
                     {typeof onOpenDebugConsole === "function" && (
                         <QuickAction title="AI debug console" description="Every AI call, its prompt, answer and cost" symbol="◈" onClick={() => runAndClose(onOpenDebugConsole)} />
                     )}
-                    {/* The last slot of the row is the community's: two half-width
-                        tiles, each nothing but the brand's own mark on the brand's own
-                        colour. No words - the logos say where they go. */}
-                    <div style={{ display: "grid", gap: "0.55rem", gridTemplateColumns: "repeat(2, minmax(0, 1fr))" }}>
-                        <CommunityTile href={DISCORD_URL} label="Join the Discord" color={DISCORD_BLURPLE}><DiscordMark /></CommunityTile>
-                        <CommunityTile href={REDDIT_URL} label="Open r/OpenHistoria on Reddit" color={REDDIT_ORANGERED}><RedditMark /></CommunityTile>
-                    </div>
                 </div>
             </QuickMenuPanel>
         );

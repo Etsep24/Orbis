@@ -662,7 +662,7 @@ const promptPackFromImport = (value) => {
         : value;
 
   if (!("promptModel" in candidate) && !("guidance" in candidate)) {
-    throw new Error("That file does not contain an Open Historia prompt pack.");
+    throw new Error("That file does not contain an ORBIS prompt pack.");
   }
 
   return candidate;

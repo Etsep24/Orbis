@@ -962,10 +962,10 @@ const Main = ({
       />
       <Presence open={isSettingsOpen} leaveMs={260}>
         <SettingsMenu
-          discordUrl={DISCORD_URL}
-          redditUrl={REDDIT_URL}
-          githubUrl={GITHUB_URL}
-          reportBugUrl="https://github.com/Open-Historia/open-historia/issues/new"
+          discordUrl=""
+          redditUrl=""
+          githubUrl=""
+          reportBugUrl=""
           context={{
             gameName: activeGame?.name || "",
             scenarioName: runtimeScenario?.name || "",

@@ -41,7 +41,7 @@ export const VISIT_TAGS = Object.freeze({
 // packs carry them (visitCount.test.js keeps the two alike).
 export const VISIT_CONSENT_LABELS = Object.freeze({
   title: "Count your visit?",
-  what: "Open Historia would like to count visits with Google Analytics and Umami, to see how many people play and which version they use.",
+  what: "ORBIS would like to count visits with Google Analytics and Umami, to see how many people play and which version they use.",
   how: "Google Analytics sets cookies. Nothing is loaded unless you say yes, and you can change your answer at any time.",
   no: "No, thanks",
   yes: "Yes, count my visits",

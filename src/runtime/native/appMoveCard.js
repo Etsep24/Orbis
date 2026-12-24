@@ -11,7 +11,7 @@ import { appMoveInfo, gamesWereMoved, moveGamesToApp, openApp } from "./appMove.
 
 // Every word the card and the notice say; the string catalog reads this table.
 export const APP_MOVE_TEXTS = Object.freeze({
-  title: "Open Historia has a new app",
+  title: "ORBIS has a new app",
   intro: "This app gets no more updates. Install the new one, then move your games and settings to it. Nothing here is deleted.",
   install: "Install the new app",
   downloading: "Downloading the new app…",

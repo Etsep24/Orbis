@@ -423,7 +423,7 @@ export const ApiSetupPrompt = ({ providerLabel = "the selected provider", missin
   const chooser = (
     <>
       <div style={{ color: "rgba(255,255,255,0.64)", fontSize: "0.8rem", lineHeight: 1.55, marginTop: "0.5rem" }}>
-        Open Historia writes every turn, advisor reply and diplomatic message with an AI model, and {providerLabel} has {missing} missing.
+        ORBIS writes every turn, advisor reply and diplomatic message with an AI model, and {providerLabel} has {missing} missing.
         Until it is set, time skips fall back to canned events and the advisor cannot answer.
       </div>
       <div

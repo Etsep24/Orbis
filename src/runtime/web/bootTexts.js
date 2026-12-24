@@ -19,7 +19,7 @@ export const BOOT_TEXTS = Object.freeze({
   bootPreparing: "Getting the world ready…",
   // The website's demo notice.
   demoTitle: "This is a demo of the game",
-  demoDesktop: "Open Historia is meant to be played in the desktop app, which runs the world map from your own machine.",
+  demoDesktop: "ORBIS is meant to be played in the desktop app, which runs the world map from your own machine.",
   demoLag: "The browser version streams every map tile over the network, so expect noticeable lag — especially when zooming or panning. It is here to try the game, not to be the best way to play it.",
   demoSaved: "Either way, your games are saved on this device.",
   demoGetApp: "Get the desktop app",

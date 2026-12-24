@@ -225,7 +225,7 @@ export const buildSuggestionComment = (suggestion, { fileName = "" } = {}) => {
   const lines = summarizeChangesForComment(suggestion.changes);
   const total = counts.details + counts.map;
   return [
-    `**Suggested changes** to this scenario (${total} ${total === 1 ? "change" : "changes"}), made with Open Historia's Suggest changes.`,
+    `**Suggested changes** to this scenario (${total} ${total === 1 ? "change" : "changes"}), made with ORBIS's Suggest changes.`,
     ...(suggestion.note ? ["", suggestion.note] : []),
     "",
     ...lines.map((line) => `- ${line}`),

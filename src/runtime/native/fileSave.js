@@ -19,7 +19,7 @@
 import { nativePlugin } from "./bridge.js";
 import { showSavedNotice } from "./savedNotice.js";
 
-export const DOWNLOADS_FOLDER = "Download/Open Historia";
+export const DOWNLOADS_FOLDER = "Download/ORBIS";
 
 const safeFileName = (name) => String(name || "export").replace(/[\\/:*?"<>|]+/g, "-").slice(0, 120);
 

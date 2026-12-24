@@ -27,7 +27,7 @@ export const tiledBasemapWording = (offer, { atInstall = false } = {}) => {
   if (offer?.unofficial) {
     return {
       title: "This scenario's detailed map can't be downloaded",
-      body: `${name} isn't on the official Open Historia list, so you're seeing the basemap.`,
+      body: `${name} isn't on the official ORBIS list, so you're seeing the basemap.`,
       accept: null,
       decline: "OK",
     };
@@ -35,7 +35,7 @@ export const tiledBasemapWording = (offer, { atInstall = false } = {}) => {
   if (offer?.withdrawn) {
     return {
       title: "This scenario's detailed map is no longer available",
-      body: `${name} was withdrawn from the official Open Historia list, so you're seeing the basemap.`,
+      body: `${name} was withdrawn from the official ORBIS list, so you're seeing the basemap.`,
       accept: null,
       decline: "OK",
     };

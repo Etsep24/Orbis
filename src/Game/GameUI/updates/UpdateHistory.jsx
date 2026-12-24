@@ -130,7 +130,7 @@ export const UpdateHistory = ({ onClose, updates = UPDATES }) => {
           <img alt="ORBIS" src="/logo.svg" style={{ height: "2.35rem", width: "2.35rem" }} />
           <div style={{ flex: 1, minWidth: 0 }}>
             <div style={{ fontSize: "1.05rem", fontWeight: 850 }}>Update history</div>
-            <div style={{ color: FAINT, fontSize: "0.74rem" }}>Every update to Open Historia, newest first.</div>
+            <div style={{ color: FAINT, fontSize: "0.74rem" }}>Every update to ORBIS, newest first.</div>
           </div>
           <button
             aria-label="Close"

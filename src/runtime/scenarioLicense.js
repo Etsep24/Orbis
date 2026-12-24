@@ -28,14 +28,14 @@ export const SCENARIO_LICENSE_URL = "https://creativecommons.org/licenses/by/4.0
 // keeps (it rebuilds every zip from checked entries) and every import ignores.
 export const SCENARIO_LICENSE_FILE = "LICENSE.txt";
 
-export const SCENARIO_LICENSE_NOTICE = "Scenarios made in Open Historia that are posted or shared in any way are released under the Creative Commons Attribution 4.0 International licence (CC BY 4.0).";
+export const SCENARIO_LICENSE_NOTICE = "Scenarios made in ORBIS that are posted or shared in any way are released under the Creative Commons Attribution 4.0 International licence (CC BY 4.0).";
 
 export const SCENARIO_LICENSE_TEXT = [
   "LICENCE",
   "",
-  "This scenario was made with Open Historia (https://openhistoria.com).",
+  "This scenario was made with ORBIS (https://openhistoria.com).",
   "",
-  "Every scenario made in Open Historia that is posted or shared in any way is",
+  "Every scenario made in ORBIS that is posted or shared in any way is",
   "released under the Creative Commons Attribution 4.0 International licence",
   "(CC BY 4.0):",
   "",

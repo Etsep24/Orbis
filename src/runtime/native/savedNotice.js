@@ -79,7 +79,7 @@ export const showSavedNotice = ({ fileName, onShare = null }) => {
   Object.assign(title.style, { fontSize: "0.86rem", fontWeight: "700" });
   const place = document.createElement("div");
   place.setAttribute("data-no-translate", "");
-  place.textContent = `Open Historia / ${fileName}`;
+  place.textContent = `ORBIS / ${fileName}`;
   Object.assign(place.style, { color: "rgba(255,255,255,0.62)", fontSize: "0.74rem", overflowWrap: "anywhere" });
   text.append(title, place);
   box.append(text);

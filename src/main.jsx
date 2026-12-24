@@ -84,7 +84,7 @@ setDebugLogContext({
     build: buildLabel(import.meta.env),
     language: typeof navigator !== "undefined" ? navigator.language : "",
 });
-logDebugEvent("app", "Open Historia started.");
+logDebugEvent("app", "ORBIS started.");
 
 // Counts the visit, and under which application (runtime/visitCount.js). Nothing
 // waits for it, and a development run counts nothing. The Android app loads no

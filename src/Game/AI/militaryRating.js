@@ -108,7 +108,7 @@ export const militaryRatingRequest = ({ polities = [], pickFrom = [], pick = MIL
     .filter((entry) => entry.name && entry.line)
     .slice(0, MILITARY_SCALE_MOST);
   const systemPrompt = [
-    "You are Open Historia's military assessor. You rate how polities make war, for the game's battle engine.",
+    "You are ORBIS's military assessor. You rate how polities make war, for the game's battle engine.",
     MILITARY_RELATIVE_LINE,
     "Each of these is a whole number from 0 to 100, where 50 is an ordinary army of its era:",
     ...MILITARY_FIGURE_LINES,

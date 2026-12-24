@@ -24,7 +24,7 @@ export const REDDIT_ORANGERED = "#ff4500";
 
 // A square tile that is nothing but the mark on its brand colour: the logo is
 // the label, the tooltip and the accessible name say where it goes.
-export const CommunityTile = ({ href, label, color, children, minHeight = "4.35rem" }) => (
+export const CommunityTile = ({ href, label, color, children, minHeight = "4.35rem" }) => !href ? null : (
     <a
         href={href}
         target="_blank"

@@ -475,13 +475,13 @@ export default function AppUpdateBanner() {
     return (
       <div style={cover} role="dialog" aria-modal="true" aria-live="polite">
         <div style={coverCard}>
-          <h2 style={coverTitle}>Updating Open Historia</h2>
+          <h2 style={coverTitle}>Updating ORBIS</h2>
           {launch.stage === "reloading" ? (
             <p style={coverText}>Loading the new version…</p>
           ) : launch.stage === "installing" ? (
             <>
               <p style={coverText}>Android is asking to install the update. When it is done, open the game again — your games are kept.</p>
-              <p style={{ ...coverText, marginTop: "0.5rem" }}>The first time, Android asks you to allow installs from Open Historia: allow it, then go back.</p>
+              <p style={{ ...coverText, marginTop: "0.5rem" }}>The first time, Android asks you to allow installs from ORBIS: allow it, then go back.</p>
               <button type="button" className="oh-tap-row" style={quietBtn} onClick={() => setLaunch(null)}>
                 Back to the game
               </button>
@@ -615,7 +615,7 @@ export default function AppUpdateBanner() {
   return (
     <div style={bar} role="status" aria-live="polite">
       <div style={text}>
-        A new version of Open Historia is ready.
+        A new version of ORBIS is ready.
         <span style={sub} title={(desktop && progress?.state === "error") || appProgress?.stage === "error" ? (desktop ? desktopStatus() : appStatus()) : undefined}>
           {desktop
             ? desktopStatus()
