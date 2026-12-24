@@ -1,0 +1,5177 @@
+import { DEMAND_CHECK_OUTCOMES } from "../../runtime/demandCheck.js";
+import { STATS_BACKEND_FIELD, STATS_BACKEND_KEYS } from "../../runtime/statsBackend.js";
+import { EVENT_TAG_ENUM, MAX_EVENT_TAGS } from "../../runtime/eventTags.js";
+import { normalizeEventPresentation } from "../../runtime/eventQuote.js";
+import {
+  TERRITORY_BASIS_DESCRIPTION,
+  TERRITORY_BASIS_DESCRIPTION_SHORT,
+  TERRITORY_BASIS_ENUM,
+} from "../../runtime/territoryBasis.js";
+import { INSTITUTION_LIFECYCLE_DECISIONS } from "../../runtime/institutions.js";
+import { INSTITUTION_CHAT_ACTION_KINDS } from "./institutionChatActions.js";
+import { extractJsonArray } from "./jsonSalvage.js";
+import { PLACE_FEED_MAX_TRENDS } from "../../runtime/placeFeed.js";
+import { WAR_ROOM_ORDERS, WAR_ROOM_STANCES } from "../../runtime/fronts/constants.js";
+import { FRONT_ORDERS_FIELD } from "./nativeFrontLedger.js";
+import { IDEOLOGIES, PARTY_ROLES } from "../../runtime/politics.js";
+import { WAR_FIGURES_FIELD } from "./warFiguresPrompt.js";
+import { ANSWER_LEDGER_KEYS } from "./jumpAnswerShelves.js";
+import { CANON_KINDS } from "../../runtime/historyTiers.js";
+const textSchema = (description) => ({
+  type: "string",
+  description,
+});
+
+const nonEmptyTextSchema = (description) => ({
+  ...textSchema(description),
+  minLength: 1,
+});
+
+const stringArraySchema = (description) => ({
+  type: "array",
+  description,
+  items: { type: "string" },
+});
+
+const actionSchema = {
+  type: "object",
+  description: "One concrete action the player can take.",
+  properties: {
+    id: textSchema("Optional stable action identifier."),
+    title: textSchema("Short display title for the action."),
+    text: textSchema("Concrete, executable description of the action."),
+    kind: textSchema('Action kind: usually "action", or "chat" only for a diplomatic conversation.'),
+    invitees: stringArraySchema("Exact polity names invited when this is a chat action."),
+    chatStarter: textSchema("Opening diplomatic message when this is a chat action."),
+  },
+  required: ["title", "text"],
+  additionalProperties: false,
+};
+
+// A chat's participants are polity NAMES — what the actions reference has always
+// shown ({"countries":["..."]}) and what resolveInvitees (gameplay.js) has always
+// read. The schema used to demand {code, name} objects, so a model that followed
+// the prose failed the schema; normalizeChatShape below still folds an object
+// to its name for a campaign whose frozen prompt shows the old shape. The
+// message list, source and status the schema once carried were never taught
+// and are the engine's to fill (buildGeneratedChat); they rode on every jump.
+const createdChatSchema = {
+  type: "object",
+  description: "A chat opened toward the player; the initiating polity speaks first.",
+  properties: {
+    title: nonEmptyTextSchema("Short title naming the purpose (e.g. 'French mediation offer')."),
+    countries: {
+      type: "array",
+      description: "The other side: one or more polities' FULL names, never the player's.",
+      minItems: 1,
+      items: nonEmptyTextSchema("A polity's FULL name (\"Spain\"), never a code."),
+    },
+    openingMessage: nonEmptyTextSchema("The speaker's own first message, in its leader's voice, TO the player: never the player's words."),
+    speaker: nonEmptyTextSchema("Who sends it: one of countries, as written. Never the player."),
+    to: textSchema("When several people play: the player polity it is written to. Otherwise empty."),
+    linkedEventId: textSchema("The event that caused it, when one did."),
+  },
+  required: ["countries", "title", "speaker", "openingMessage"],
+  additionalProperties: false,
+};
+
+// A time skip's letter that offers the player peace carries its terms
+// (Game/AI/warAndPeace.js offerPeace): only in the skip's own outreach, where
+// the [War Weariness, Peace and Alliances] block teaches it. Flat, each field
+// a line, as the jump's size guard asks (projectOpSchema.test.js).
+const peaceOfferSchema = {
+  type: "object",
+  description: "Only in a letter offering the player peace: its terms.",
+  properties: {
+    territory: { type: "string", enum: ["as held", "restored"] },
+    reparationsPayer: textSchema("Who pays; empty for nobody."),
+    reparationsPercent: { type: "number", description: "% of the payer's GDP a year." },
+    reparationsYears: { type: "integer" },
+    moreTerms: textSchema("Other terms, as in a peaceTreaties line."),
+  },
+  required: ["territory"],
+  additionalProperties: false,
+};
+const outreachChatSchema = {
+  ...createdChatSchema,
+  properties: { ...createdChatSchema.properties, peaceOffer: peaceOfferSchema },
+};
+
+// Field descriptions are kept to a line. The jump's schema rides on every
+// request and a test holds it to a size (projectOpSchema.test.js); the long form
+// of every lever is in the actions reference and the directives the jump is
+// always given, so a description here only has to say what the field IS.
+// A region is written by its NAME (AI/nameRefs.js). The field keeps its old
+// name because saved turns and previews carry it; what goes in it is
+// "region: <name>", or "country: <name>" for the whole of a country, a
+// territory or a dependency (AI/namedAreas.js).
+const regionIdSchema = textSchema("The region's NAME as the map spells it, \"region: Hamhung\", or \"country: <name>\" for all of it. Never an id.");
+const regionNameSchema = textSchema("Region name, when known.");
+
+const regionTransferSchema = {
+  type: "object",
+  description: "Legal sovereignty of one region passes; wartime occupation is regionControlOps.",
+  properties: {
+    regionId: regionIdSchema,
+    regionName: regionNameSchema,
+    fromCode: textSchema("Previous owner's FULL name (\"Spain\"), never a code."),
+    toCode: textSchema("New owner's FULL name (\"Spain\"), never a code."),
+    note: textSchema("Brief reason."),
+    // Optional in the contract so an older payload still validates; the actions
+    // reference asks for it on every entry. See runtime/territoryBasis.js.
+    basis: { type: "string", enum: [...TERRITORY_BASIS_ENUM], description: TERRITORY_BASIS_DESCRIPTION },
+    wholeCountry: {
+      type: "boolean",
+      description:
+        "True ONLY when one polity takes EVERY region another still holds: fromCode is the losing "
+        + "polity's full name and regionId repeats it. Unset moves one region.",
+    },
+  },
+  required: ["regionId", "toCode"],
+  additionalProperties: false,
+};
+
+const regionClaimSchema = {
+  type: "object",
+  description: "A polity's claim on land it does not hold.",
+  properties: {
+    regionId: regionIdSchema,
+    regionName: regionNameSchema,
+    claimantCode: textSchema("Claiming polity's FULL name (\"Spain\"), never a code."),
+    drop: {
+      type: "boolean",
+      description: "True WITHDRAWS it (renounced, traded, lost). Unset asserts it.",
+    },
+    allClaimants: { type: "boolean", description: "With drop: everyone's claim goes." },
+    note: textSchema("Brief reason."),
+  },
+  required: ["regionId", "claimantCode"],
+  additionalProperties: false,
+};
+
+// AI-authored updates to a country's PERSISTENT stat sheet (world.countryStats[code]).
+// Only fields that CHANGED this period are sent; everything else persists. Absolute
+// values, not deltas. Kept self-contained (no percentageSchema dep, which is defined
+// later). LIVE via the tool schema, so it reaches existing frozen-prompt games.
+const statPct = (description) => ({ type: "integer", minimum: 0, maximum: 100, description });
+const statsUpdateSchema = {
+  type: "object",
+  description: "Only the fields that changed, as absolute values.",
+  properties: {
+    capital: textSchema("Capital, only when it changes."),
+    continent: textSchema("Continent / broad region, only when it changes."),
+    government: textSchema("Government system and ideology, only when it changes."),
+    leader: textSchema("Head of state or government, only when it changes."),
+    stability: statPct("National stability 0-100."),
+    indices: {
+      type: "object",
+      description: "The standard sheet's strategic indices that changed.",
+      properties: {
+        sovereignty: statPct("Practical political sovereignty."),
+        foodAutonomy: statPct("Domestic food autonomy."),
+        energyAutonomy: statPct("Domestic energy autonomy."),
+        economicIndependence: statPct("Economic independence."),
+        internalSecurity: statPct("Internal security."),
+        internationalReputation: statPct("International reputation / standing."),
+      },
+      maxProperties: 12,
+      additionalProperties: statPct("A scenario-defined strategic index, 0-100."),
+    },
+    customStats: {
+      type: "object",
+      description: "The scenario's own stats that changed, by the keys and ranges declared here.",
+      maxProperties: 60,
+      additionalProperties: { type: "number" },
+    },
+    economy: {
+      type: "object",
+      properties: {
+        gdp: textSchema("GDP estimate."),
+        gdpGrowth: textSchema("Annual GDP growth estimate."),
+        gdpPerCapita: textSchema("GDP per capita estimate."),
+        currency: textSchema("Currency."),
+        inflation: textSchema("Inflation estimate."),
+        unemployment: textSchema("Unemployment estimate."),
+        publicDebt: textSchema("Public debt estimate."),
+        budgetBalance: textSchema("Budget balance estimate."),
+      },
+      additionalProperties: false,
+    },
+    gdpBreakdown: {
+      type: "object",
+      description: "Agriculture/industry/services shares — send all three together so they still sum to ~100.",
+      properties: {
+        agriculture: statPct("Agriculture share of GDP."),
+        industry: statPct("Industry share of GDP."),
+        services: statPct("Services share of GDP."),
+      },
+      additionalProperties: false,
+    },
+  },
+  additionalProperties: false,
+};
+
+const controlRegionIdSchema = nonEmptyTextSchema("The region's id or name, or the exact place the event names.");
+const regionControlOpSchema = {
+  description: "One de-facto control operation.",
+  anyOf: [
+    {
+      type: "object",
+      properties: {
+        op: { type: "string", enum: ["contest"] },
+        regionId: controlRegionIdSchema,
+        regionName: regionNameSchema,
+        fromCode: nonEmptyTextSchema("Defending controller's FULL name."),
+        actorCode: nonEmptyTextSchema("Attacking polity's FULL name."),
+        note: textSchema("Brief reason."),
+      },
+      required: ["op", "regionId", "fromCode", "actorCode"],
+      additionalProperties: false,
+    },
+    {
+      type: "object",
+      properties: {
+        op: { type: "string", enum: ["control"] },
+        regionId: controlRegionIdSchema,
+        regionName: regionNameSchema,
+        fromCode: nonEmptyTextSchema("Previous controller's FULL name."),
+        toCode: nonEmptyTextSchema("New controller's FULL name."),
+        note: textSchema("Brief reason."),
+        basis: { type: "string", enum: [...TERRITORY_BASIS_ENUM], description: TERRITORY_BASIS_DESCRIPTION_SHORT },
+        wholeCountry: {
+          type: "boolean",
+          description: "True only when the new controller takes EVERY region the other still holds; regionId repeats its name.",
+        },
+      },
+      required: ["op", "regionId", "fromCode", "toCode"],
+      additionalProperties: false,
+    },
+    {
+      type: "object",
+      properties: {
+        op: { type: "string", enum: ["clear_contest"] },
+        regionId: controlRegionIdSchema,
+        regionName: regionNameSchema,
+        fromCode: textSchema("Current controller's FULL name, preferred."),
+        claimantCode: textSchema("The contender to remove. Omit only with clearAll."),
+        clearAll: { type: "boolean", description: "Remove every contender — only for a final settlement; a ceasefire removes one claimantCode." },
+        note: textSchema("Brief reason."),
+      },
+      required: ["op", "regionId"],
+      additionalProperties: false,
+    },
+  ],
+};
+
+const polityChangeSchema = {
+  type: "object",
+  description: "One polity operation; only create and restore introduce a polity.",
+  properties: {
+    operation: {
+      type: "string",
+      description:
+        "update: an existing polity's data; create: a genuinely new polity; rename: a new full name, same polity; "
+        + "restore: a dormant polity returns; dissolve: it ends, once its land is settled.",
+      enum: ["update", "create", "rename", "restore", "dissolve"],
+    },
+    code: textSchema("The polity's exact FULL current name, never a code; for create or restore, the new one."),
+    name: textSchema("rename: the NEW full name (required); otherwise only when the display name changes."),
+    color: textSchema("New six-digit hex colour, only when it changes."),
+    aliases: stringArraySchema("Alternative names."),
+    // The prompt asks for this and gameState normalizes/clamps/writes it, but it
+    // was missing here — and additionalProperties:false means a json_schema
+    // provider could never emit it, so international reputation silently never
+    // moved. Declaring it is what actually connects that feature.
+    reputation: {
+      type: "number",
+      description: "International reputation 0-100, only when it changes: 0 a pariah, 100 universally trusted.",
+    },
+    intelligence: {
+      type: "number",
+      description: "Intelligence service 0-100, only when it changes: how much of others' diplomacy it reads and keeps of its own.",
+    },
+    // Wars and Fronts Pt.2 (runtime/militaryStats.js): a change, not a figure, so the model needs
+    // none it was not shown. Its five keys named in words: the schema's size guard (projectOpSchema.test.js).
+    military: {
+      type: "object",
+      description: "Lasting change in how it fights, each -40 to 40: quality, technology, spending, manpower, land, sea, air.",
+      additionalProperties: { type: "number" },
+    },
+    tags: stringArraySchema(
+      "Defining traits (ideology, alignment, posture), only when they change, and then the COMPLETE list.",
+    ),
+    note: textSchema("Brief reason."),
+    stats: statsUpdateSchema,
+  },
+  required: ["operation", "code"],
+  additionalProperties: false,
+};
+
+// `composition` and `posture` below are the unit system's own fields. Every op
+// object here is additionalProperties: false, so a provider that does not
+// enforce the tool schema server-side (not all of the supported ones do) would
+// have a stray value rejected by validateGameplayPayload — and that fails the
+// WHOLE turn's structured output into a fallback simulation, which is exactly
+// the failure the note field on the spawn op was added to prevent (see its
+// comment below).
+// WHERE, in words (AI/placement.js): "Kharkiv, Ukraine", "near Kharkiv, Ukraine",
+// "eastern Ukraine", "coast of Crimea", "off Sevastopol, Ukraine", "Donetsk
+// Oblast, Ukraine facing Russia". The engine finds the point. Stated once here
+// and explained once in the call-time directive ([Placing Things]) — the jump's
+// schema has a size budget (projectOpSchema.test.js) and five copies of a
+// grammar would spend it.
+// The country after the comma is not optional: two countries have a Montana.
+// Each name is said with its kind (AI/nameRefs.js): Georgia is a country and a state.
+const atSchema = { type: "string", description: "Where, in words, each name with its kind: \"region: Montana, country: United States\". Preferred to lng/lat." };
+
+const unitSchema = {
+  type: "object",
+  description: "A military unit to create on the map.",
+  properties: {
+    id: textSchema("Stable unit identifier."),
+    name: nonEmptyTextSchema("Display name for the unit."),
+    type: {
+      type: "string",
+      description: "Unit type.",
+      enum: ["infantry", "armor", "air", "naval", "artillery", "garrison"],
+    },
+    ownerCode: nonEmptyTextSchema("Owning polity's FULL country name (\"Spain\"), never a country code."),
+    strength: {
+      type: "integer",
+      description: "Percent of ESTABLISHED strength (100 fresh, 20 a shell), not a power score: the size goes in composition.",
+      minimum: 1,
+      maximum: 100,
+    },
+    composition: nonEmptyTextSchema("What it is made of, in a few words: \"1 carrier, 2 frigates\", \"3 tank regiments\"."),
+    at: atSchema,
+    lng: { type: "number", description: "Only with no `at`.", minimum: -180, maximum: 180 },
+    lat: { type: "number", description: "Only with no `at`.", minimum: -90, maximum: 90 },
+    regionId: textSchema("Only with no `at`: the region's name, as \"region: <name>\"."),
+    status: {
+      type: "string",
+      description: "Optional unit status.",
+      enum: ["idle", "moving", "engaged", "pending"],
+    },
+    posture: {
+      type: "string",
+      description: "What it is DOING; the engine keeps a patrolling unit on station, so say it once.",
+      enum: ["holding", "massing", "patrol", "transit", "exercise", "blockade", "withdrawing", "assaulting"],
+    },
+    note: textSchema("One present-tense sentence on what it is doing and where; shown to the player."),
+  },
+  required: ["name", "type", "ownerCode", "strength", "composition"],
+  additionalProperties: false,
+};
+
+const unitOpSchema = {
+  description: "op spawn, move, strength or remove, with the fields that op needs.",
+  anyOf: [
+    {
+      type: "object",
+      properties: {
+        op: { type: "string", enum: ["spawn"] },
+        unit: unitSchema,
+        // unitSchema already carries its own `note`; this is here only because a
+        // model that has just written move/strength/remove — which DO take a
+        // top-level note — reaches for the same field out of habit on a spawn.
+        // Previously rejected outright (additionalProperties: false with no
+        // "note" here), which failed the WHOLE turn's structured output and
+        // forced a fallback simulation over one stray field on one op.
+        note: textSchema("Optional operational note (prefer unit.note instead)."),
+      },
+      required: ["op", "unit"],
+      additionalProperties: false,
+    },
+    {
+      type: "object",
+      properties: {
+        op: { type: "string", enum: ["move"] },
+        unitId: nonEmptyTextSchema("The existing unit's NAME, exactly as Current Military Units lists it."),
+        at: atSchema,
+        toLng: { type: "number", minimum: -180, maximum: 180 },
+        toLat: { type: "number", minimum: -90, maximum: 90 },
+        regionId: textSchema("Only with no `at`: the destination region's name, as \"region: <name>\"."),
+        posture: {
+          type: "string",
+          description: "Only when the move changes what it is doing.",
+          enum: ["holding", "massing", "patrol", "transit", "exercise", "blockade", "withdrawing", "assaulting"],
+        },
+        note: textSchema("Brief explanation."),
+      },
+      required: ["op", "unitId"],
+      additionalProperties: false,
+    },
+    {
+      type: "object",
+      properties: {
+        op: { type: "string", enum: ["strength"] },
+        unitId: nonEmptyTextSchema("The existing unit's NAME, exactly as Current Military Units lists it."),
+        strength: {
+          type: "integer",
+          description: "The formation's remaining percentage of established strength. 0 destroys it; omit for a refit.",
+          minimum: 0,
+          maximum: 100,
+        },
+        // A refit: what the formation is made of once ships or equipment are replaced (gameState.js normalizeUnitOp).
+        composition: textSchema("Its new make-up, when refitted."),
+        note: textSchema("Brief explanation of the operation."),
+      },
+      required: ["op", "unitId"],
+      additionalProperties: false,
+    },
+    {
+      type: "object",
+      properties: {
+        op: { type: "string", enum: ["remove"] },
+        unitId: nonEmptyTextSchema("The existing unit's NAME, exactly as Current Military Units lists it."),
+        note: textSchema("Brief explanation of the operation."),
+      },
+      required: ["op", "unitId"],
+      additionalProperties: false,
+    },
+  ],
+};
+
+const markerStatusSchema = {
+  type: "string",
+  enum: ["planned", "under_construction", "active", "damaged", "inactive", "abandoned", "destroyed"],
+  description: "Current lifecycle state of the persistent physical feature.",
+};
+
+const markerSchema = {
+  type: "object",
+  description: "A named structure. kind is free-form lowercase: city, military base, silo, embassy, port, airfield…",
+  properties: {
+    id: textSchema("Stable marker identifier."),
+    name: nonEmptyTextSchema("Display name."),
+    kind: nonEmptyTextSchema("What it is, as a short lowercase noun phrase."),
+    ownerCode: textSchema("Owning polity's FULL name (\"Spain\") when owned, never a code."),
+    status: markerStatusSchema,
+    at: atSchema,
+    lng: { type: "number", description: "Only with no `at`.", minimum: -180, maximum: 180 },
+    lat: { type: "number", description: "Only with no `at`.", minimum: -90, maximum: 90 },
+    note: textSchema("Brief description, shown when inspected."),
+    foundedAt: textSchema("In-game date it was built or founded."),
+  },
+  required: ["name", "kind"],
+  additionalProperties: false,
+};
+
+// The player's espionage orders, executed by the event that carries them: an
+// agent deployed to a country or recalled from it. Only the player's own
+// service — foreign agents are the engine's (spycraft.js resolveEspionage).
+const spyOpSchema = {
+  type: "object",
+  properties: {
+    op: { type: "string", enum: ["deploy", "recall"] },
+    target: nonEmptyTextSchema("The target country's FULL name as this world names it, never a code."),
+    coverStory: textSchema("One line on who the officer poses as. Optional; deploy only."),
+    note: textSchema("Why, in a few words. Optional."),
+  },
+  required: ["op", "target"],
+  additionalProperties: false,
+};
+
+// A document held by the governments it was addressed to (runtime/reports.js).
+// It rides in the jump's own answer — a report costs no request of its own —
+// and it never carries impacts: what moved the map is public.
+const reportOpSchema = {
+  description: "create a document, or share an existing one with more polities.",
+  anyOf: [
+    {
+      type: "object",
+      properties: {
+        op: { type: "string", enum: ["create"] },
+        reportId: textSchema("A short stable id you choose, to share it later."),
+        title: nonEmptyTextSchema("The document's own heading."),
+        body: nonEmptyTextSchema("The document itself, in its own voice — see [Reports]. Markdown."),
+        visibleTo: stringArraySchema("The polities that hold it, by FULL name. Empty only for a document published to all."),
+        from: textSchema("The polity whose document it is — who wrote or sent it — by FULL name."),
+        dateline: textSchema("Its date (YYYY-MM-DD), when it carries one."),
+      },
+      required: ["op", "title", "body", "visibleTo"],
+      additionalProperties: false,
+    },
+    {
+      type: "object",
+      properties: {
+        op: { type: "string", enum: ["share"] },
+        reportId: nonEmptyTextSchema("The existing report's id, or its exact title."),
+        visibleTo: stringArraySchema("The polities that now hold it too, by FULL name."),
+        from: textSchema("The holder who passed it on, when one did."),
+      },
+      required: ["op", "reportId", "visibleTo"],
+      additionalProperties: false,
+    },
+  ],
+};
+
+const markerOpSchema = {
+  description: "build a genuinely new structure; update or rename an existing one; remove only when it ceases to exist; population when a city's population changes.",
+  anyOf: [
+    {
+      type: "object",
+      properties: {
+        op: { type: "string", enum: ["build"] },
+        marker: markerSchema,
+      },
+      required: ["op", "marker"],
+      additionalProperties: false,
+    },
+    // The same build, written flat. Models routinely put the structure's fields
+    // beside `op` instead of nesting them under `marker`, and the engine has always
+    // read that shape (normalizeMarkerOp falls back to the entry itself). Only this
+    // schema refused it — and because a rejected op fails the WHOLE payload, one
+    // flattened building threw away the entire turn and left the player with
+    // fallback events. Accept what we already understand.
+    {
+      type: "object",
+      properties: {
+        op: { type: "string", enum: ["build"] },
+        id: textSchema("Stable marker identifier."),
+        name: nonEmptyTextSchema("Name of the structure or place."),
+        kind: textSchema("What it is: city, base, bunker, silo, embassy, port."),
+        ownerCode: textSchema("Owning polity's FULL name (\"Spain\"), never a code."),
+        status: markerStatusSchema,
+        at: atSchema,
+        lng: { type: "number", description: "Only with no `at`.", minimum: -180, maximum: 180 },
+        lat: { type: "number", description: "Only with no `at`.", minimum: -90, maximum: 90 },
+        note: textSchema("Brief explanation."),
+      },
+      required: ["op", "name"],
+      additionalProperties: false,
+    },
+    {
+      type: "object",
+      properties: {
+        op: { type: "string", enum: ["update"] },
+        markerId: textSchema("Leave out: a structure is found by its name."),
+        name: textSchema("The existing structure's name, exactly as the structures list spells it."),
+        kind: textSchema("New kind, when it materially changed."),
+        ownerCode: textSchema("New operating polity's FULL name, when control changes."),
+        status: markerStatusSchema,
+        at: { type: "string", description: "New place, with its country, only when it genuinely relocates." },
+        lng: { type: "number", description: "New longitude, only with no `at`.", minimum: -180, maximum: 180 },
+        lat: { type: "number", description: "New latitude, only with no `at`.", minimum: -90, maximum: 90 },
+        note: textSchema("Updated brief description."),
+      },
+      required: ["op"],
+      additionalProperties: false,
+    },
+    {
+      type: "object",
+      properties: {
+        op: { type: "string", enum: ["remove"] },
+        markerId: textSchema("Leave out: a structure is found by its name."),
+        name: textSchema("The existing structure's name, exactly as the structures list spells it."),
+        note: textSchema("Brief explanation."),
+      },
+      required: ["op"],
+      additionalProperties: false,
+    },
+    {
+      type: "object",
+      properties: {
+        op: { type: "string", enum: ["rename"] },
+        markerId: textSchema("Leave out: a structure is found by its name."),
+        name: nonEmptyTextSchema("Current name of the structure or city."),
+        newName: nonEmptyTextSchema("New display name."),
+        note: textSchema("Brief explanation."),
+      },
+      required: ["op", "name", "newName"],
+      additionalProperties: false,
+    },
+    {
+      type: "object",
+      properties: {
+        op: { type: "string", enum: ["population"] },
+        markerId: textSchema("Leave out: a structure is found by its name."),
+        name: nonEmptyTextSchema("The city."),
+        population: {
+          type: "integer",
+          description: "New total population, a whole number of people.",
+          minimum: 0,
+        },
+        note: textSchema("Why: siege, famine, industrial boom, refugees."),
+      },
+      required: ["op", "name", "population"],
+      additionalProperties: false,
+    },
+  ],
+};
+
+const projectMilestoneSchema = {
+  type: "object",
+  description: "One dated checkpoint on the way to a project's completion.",
+  properties: {
+    id: textSchema("Stable milestone identifier, when updating an existing one."),
+    title: nonEmptyTextSchema("Short description of the checkpoint, e.g. \"Sea trials begin\"."),
+    date: textSchema("In-game date the checkpoint is expected or was reached (YYYY-MM-DD)."),
+    status: {
+      type: "string",
+      description:
+        "pending until reached; done once achieved; slipped if it is late but still coming "
+        + "(give it a new date); missed if it will never be reached. The engine marks a milestone "
+        + "slipped when its date passes with nothing said. "
+        + "For a recurring checkpoint, send done each time it is performed - the engine "
+        + "rolls it to the next occurrence and sets it pending again by itself.",
+      enum: ["pending", "slipped", "done", "missed"],
+    },
+    repeat: {
+      type: "string",
+      description:
+        "Set for a standing commitment that comes round again - an annual drill, a "
+        + "quarterly review, a monthly rotation. Marking it done does NOT retire it: the "
+        + "engine advances the date by one interval (keeping the same day of the year) and "
+        + "sets it pending, so the board always shows the next one. Give a recurring "
+        + "checkpoint a date, so it keeps the slot it is meant to fall on; without one the "
+        + "engine can only count forward from whenever it was last performed. Leave empty "
+        + "for a one-off checkpoint that happens once and is finished.",
+      enum: ["weekly", "monthly", "quarterly", "annual", "biennial"],
+    },
+    note: textSchema("Brief detail about the checkpoint."),
+  },
+  required: ["title"],
+  additionalProperties: false,
+};
+
+const projectSchema = {
+  type: "object",
+  description:
+    "A long-running effort that spans multiple rounds: a research or industrial "
+    + "programme, a construction project, a military operation, a covert operation, "
+    + "or a sustained political or diplomatic campaign. Distinct from a queued "
+    + "action, which is one thing done this round and resolved by the next jump.",
+  properties: {
+    id: textSchema("Stable project identifier. Copy it EXACTLY from the running-projects list when updating one; omit it when starting something new."),
+    name: nonEmptyTextSchema("The name the project is known by, e.g. \"Project Leviathan\" or \"Operation Kingfisher\"."),
+    kind: {
+      type: "string",
+      description: "operation for a military, intelligence or covert undertaking; project for a programme, build or civil effort.",
+      enum: ["project", "operation"],
+    },
+    ownerCode: textSchema(
+      "Running polity's FULL country name (\"Spain\"), never a country code. Leave empty "
+      + "for the player's own - and this field decides who controls the entry, so getting "
+      + "it wrong matters: an entry with an owner other than the player's is THEIRS, the "
+      + "player can only watch it, and neither they nor you may set its priority or call it "
+      + "off. Set it for a foreign power's programme the player's services have learned of; "
+      + "leave it empty for anything the player is actually running, including an operation "
+      + "of theirs aimed AT a foreign programme.",
+    ),
+    summary: nonEmptyTextSchema("One or two sentences on what this is and what it is meant to achieve."),
+    status: {
+      type: "string",
+      description:
+        "proposed (agreed but not begun), active (under way), stalled (blocked or "
+        + "starved of resources), paused (deliberately suspended), complete, failed, "
+        + "or cancelled.",
+      enum: ["proposed", "active", "stalled", "paused", "complete", "failed", "cancelled"],
+    },
+    priority: {
+      type: "string",
+      description:
+        "How much attention the PLAYER wants this to get. They set it themselves "
+        + "on the board - leave it out entirely unless they have told you in this "
+        + "conversation to raise or drop something's priority. It is never your own "
+        + "judgement of how important a programme is, and overwriting it discards an "
+        + "instruction they gave. It exists only on the player's OWN work: a foreign "
+        + "power's programme has no priority, they cannot give it one, and asking for "
+        + "one on their behalf is refused.",
+      enum: ["high", "normal", "low"],
+    },
+    progress: {
+      type: "integer",
+      description: "How far along it is, 0-100. Move this whenever the narrative advances or sets it back.",
+      minimum: 0,
+      maximum: 100,
+    },
+    tags: stringArraySchema(
+      "Short lowercase categories the player can filter by - military, political, "
+      + "naval, economic, research, intelligence, infrastructure, nuclear, space. "
+      + "Invent what fits this campaign; reuse the same spelling across projects.",
+    ),
+    secrecy: {
+      type: "string",
+      description: "public if openly known, restricted if known only inside government, covert if deniable and secret.",
+      enum: ["public", "restricted", "covert"],
+    },
+    // Only the two VERDICTS are offered. "doubted" is stamped by the engine when
+    // the agent an entry came from turns out to be compromised, and is absent from
+    // this enum on purpose: a model must never be able to cast doubt on the board
+    // itself, only to settle a doubt already cast — and only from a fresh source.
+    verification: {
+      type: "string",
+      description:
+        "Only for an entry the board shows as doubted, and only once a fresh source is in place: "
+        + "confirmed if the new material shows the effort is real, refuted if it shows there was never "
+        + "anything there (pair refuted with failing the entry). Leave it out otherwise.",
+      enum: ["confirmed", "refuted"],
+    },
+    startedAt: textSchema("In-game date work began (YYYY-MM-DD)."),
+    ongoing: {
+      type: "boolean",
+      description:
+        "True for a standing effort with no planned end - a permanent patrol, a "
+        + "continuous intelligence or security programme, an alliance kept in good "
+        + "repair. Leave targetDate empty when this is true, and never invent an end "
+        + "date for something that is simply meant to continue.",
+    },
+    targetDate: textSchema("In-game date it is expected to complete (YYYY-MM-DD). Omit entirely for an ongoing effort. This is what the board measures overdue against."),
+    milestones: {
+      type: "array",
+      description: "Checkpoints along the way, earliest first. The soonest pending one is shown as the project's next milestone.",
+      items: projectMilestoneSchema,
+    },
+    lastUpdate: textSchema("One present-tense sentence on what most recently changed. Shown to the player verbatim."),
+    linkedUnitIds: stringArraySchema("Ids of units carrying this out, copied exactly from the unit list."),
+    linkedMarkerIds: stringArraySchema("Ids of structures this is built around, copied exactly from the structure list."),
+    focus: {
+      type: "object",
+      description: "Where on the map this is happening, so the player can jump the camera to it.",
+      properties: {
+        lng: { type: "number", description: "Longitude.", minimum: -180, maximum: 180 },
+        lat: { type: "number", description: "Latitude.", minimum: -90, maximum: 90 },
+      },
+      required: ["lng", "lat"],
+      additionalProperties: false,
+    },
+    note: textSchema("Anything else worth keeping: estimated cost, blockers, who is running it."),
+    onComplete: {
+      type: "object",
+      description:
+        "What finishing this project DOES to the world, applied automatically the "
+        + "moment it is completed and never applied twice - and never at all if it "
+        + "is cancelled or fails. Use it whenever the project's whole point is a "
+        + "concrete change: a campaign to annex a province (regionTransfers), a "
+        + "unification or regime change that renames or recolours a polity "
+        + "(polityChanges), a claim the effort would drop if it collapsed "
+        + "(regionClaims with drop true). Without this a finished project is only a "
+        + "progress bar that reached 100 while the map stayed exactly as it was. "
+        + "MOST PROJECTS HAVE NO onComplete: a research programme, a construction "
+        + "project or a campaign of influence finishes narratively and takes none. "
+        + "Attach one only when completion causes a specific, nameable change of "
+        + "territory or of a polity's identity.",
+      // Described by reference rather than re-embedded. These three schemas are
+      // already spelled out in full under impacts in the very same payload, and
+      // repeating them here cost ~6.3 KB of every jump prompt to say the same
+      // thing a second time. normalizeProjectOnComplete (runtime/gameState.js)
+      // normalizes whatever arrives, so the loose shape costs nothing at the
+      // ingest end either.
+      properties: {
+        polityChanges: {
+          type: "array",
+          description: "Polity identity changes enacted on completion. Same entry shape as impacts.polityChanges.",
+          items: { type: "object" },
+        },
+        regionTransfers: {
+          type: "array",
+          description: "Map ownership changes enacted on completion. Same entry shape as impacts.regionTransfers.",
+          items: { type: "object" },
+        },
+        regionClaims: {
+          type: "array",
+          description: "Claims asserted or dropped on completion. Same entry shape as impacts.regionClaims.",
+          items: { type: "object" },
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  required: ["name", "summary"],
+  additionalProperties: false,
+};
+
+// ONE flat op, discriminated by `op`, rather than six overlapping anyOf variants.
+//
+// Why: the six-variant version was 41.5 KB serialized — 66% of the ENTIRE jump
+// tool schema, three times what every other impact branch cost put together —
+// because three of its variants (nested create, flat create, update) each
+// restated projectSchema's twenty properties in full. It was ~10k tokens sent on
+// every jump, and on a segmented jump, once per segment.
+//
+// Collapsing it is not only cheaper, it is more reliable. A six-branch anyOf is
+// one of the worst constructs for Gemini's OpenAPI subset (see geminiSchema.js)
+// and for small local models, which routinely pick the wrong branch or emit a
+// blend of two. One object with an op enum is what they handle well.
+//
+// Nothing is lost at the ingest end: normalizeProjectOp (runtime/gameState.js)
+// already resolves every op name and alias, already reads a create written flat
+// OR nested (`operation.project ?? operation`), and already merges a create that
+// names an existing project into an update of only the fields it carried. The
+// old schema was describing tolerance the reducer had all along.
+const projectOpSchema = {
+  type: "object",
+  description:
+    "A change to the player's Projects & Operations board. Set op, name the project, "
+    + "and send ONLY the fields that op needs — everything omitted keeps its current value. "
+    + "op create opens a new effort (give it a summary too); update moves an existing one; "
+    + "milestone records a checkpoint; complete, cancel or fail close it while keeping it on "
+    + "the board; remove erases an entry that should never have been opened, which is NOT how "
+    + "a project ends.",
+  properties: {
+    op: {
+      type: "string",
+      description: "Which change this is.",
+      enum: ["create", "update", "milestone", "complete", "cancel", "fail", "remove"],
+    },
+    projectId: textSchema("Existing project id, copied EXACTLY from the running-projects list. Omit when opening something new."),
+    name: nonEmptyTextSchema(
+      "The project's name — the new name when opening one, otherwise its CURRENT name copied "
+      + "exactly from the running-projects list, which is how it is found when no id is given.",
+    ),
+    newName: textSchema("A new name, only when the project is being renamed."),
+    milestone: projectMilestoneSchema,
+    // Every descriptive field a project has, all optional. `name` is redefined
+    // above (a create names a new project, an update identifies an existing
+    // one), and `id` is spelled projectId here.
+    kind: projectSchema.properties.kind,
+    ownerCode: projectSchema.properties.ownerCode,
+    summary: textSchema("What this is and what it is meant to achieve. Required when opening one; on an update send it only if it changed."),
+    status: projectSchema.properties.status,
+    priority: projectSchema.properties.priority,
+    progress: projectSchema.properties.progress,
+    tags: projectSchema.properties.tags,
+    secrecy: projectSchema.properties.secrecy,
+    startedAt: projectSchema.properties.startedAt,
+    ongoing: projectSchema.properties.ongoing,
+    targetDate: projectSchema.properties.targetDate,
+    milestones: projectSchema.properties.milestones,
+    lastUpdate: projectSchema.properties.lastUpdate,
+    linkedUnitIds: projectSchema.properties.linkedUnitIds,
+    linkedMarkerIds: projectSchema.properties.linkedMarkerIds,
+    focus: projectSchema.properties.focus,
+    note: textSchema("Anything else worth keeping, or — when closing one — a sentence on how it ended."),
+    onComplete: projectSchema.properties.onComplete,
+    // The nested spelling of a create, kept permissive rather than re-embedding
+    // projectSchema for the third time. The model is no longer TOLD to nest, so
+    // this is pure tolerance for one that does anyway: additionalProperties is
+    // false, so without this key a nested create would fail schema validation and
+    // cost the whole turn, which is exactly the failure the flat variant was
+    // added to prevent. normalizeProjectOp reads it either way.
+    project: {
+      type: "object",
+      description: "Legacy nested form of a create. Prefer the flat fields above.",
+    },
+  },
+  required: ["op", "name"],
+  additionalProperties: false,
+};
+
+const institutionLifecycleImpactOpSchema = {
+  type: "object",
+  description:
+    "A canonical institution lifecycle act by an AI-controlled government. Use only when this event itself politically justifies founding, inviting, applying, responding, withdrawing, or opening formal discipline/dissolution business. The actor is sovereign: never use the human player's polity as actor for accept/apply/found/withdraw/respond. An invitation/application is NOT membership; native institution law resolves it.",
+  properties: {
+    op: {
+      type: "string",
+      enum: ["found", "invite", "apply", "respond", "withdraw", "expel", "suspend", "reinstate", "dissolve"],
+    },
+    actorPolity: textSchema("AI-controlled polity making this institutional act, using its exact canonical name."),
+    institutionId: textSchema("Existing institution id copied exactly from canonical institution context. Omit only for found."),
+    targetPolity: textSchema("invite/expel/suspend/reinstate: exact target polity name."),
+    caseId: textSchema("respond: exact pending lifecycle case id supplied by canonical context."),
+    requestedStatus: textSchema("invite/apply: requested status such as member or observer."),
+    decision: { type: "string", enum: [...INSTITUTION_LIFECYCLE_DECISIONS] },
+    reason: textSchema("Concise political/strategic reason grounded in current relations, PWv2 context and institution fit."),
+    terms: textSchema("Counterconditions or accession terms when relevant."),
+    name: textSchema("found: institution name."),
+    shortName: textSchema("found: optional short name/acronym."),
+    kind: textSchema("found: institution kind, e.g. military_alliance, regional_bloc, economic_union, international_organization, other."),
+    purpose: stringArraySchema("found: concrete purposes/mandates."),
+    geographicScope: stringArraySchema("found: political/geographic scope; this informs whether membership makes sense."),
+    primaryThreatModel: stringArraySchema("found: named threats/adversaries the institution explicitly organizes around, if any."),
+    politicalCharacter: textSchema("found: concise political identity/character."),
+    votingRule: textSchema("found: governance decision rule, normally simple-majority unless the event establishes another rule."),
+    minimumFoundingMembers: { type: "integer", minimum: 1, maximum: 64 },
+    accessionMode: { type: "string", enum: ["approval", "direct"], description: "found: whether later accession needs an institutional vote or is direct once the applicant accepts." },
+    allowObserver: { type: "boolean", description: "found: whether observer status is permitted." },
+    withdrawalMode: { type: "string", enum: ["unilateral", "notice", "approval", "not-permitted"], description: "found: charter withdrawal rule." },
+    withdrawalNoticeDays: { type: "integer", minimum: 0, maximum: 3650, description: "found: notice period when withdrawalMode is notice." },
+    expulsionMode: { type: "string", enum: ["approval", "not-permitted"], description: "found: whether formal expulsion can be proposed." },
+    dissolutionMode: { type: "string", enum: ["approval", "not-permitted"], description: "found: whether formal dissolution can be proposed." },
+    invitees: stringArraySchema("found: governments invited to become founding participants; invitation does not make them members."),
+    charterNote: textSchema("found: concise founding charter note/obligation summary."),
+  },
+  required: ["op", "actorPolity"],
+  additionalProperties: false,
+};
+
+const politicalActorImpactOpSchema = {
+  type: "object",
+  description: "Political World change; args as JSON in argsJson.",
+  properties: {
+    op: {
+      type: "string",
+      enum: [
+        "create-party", "update-party", "dissolve-party", "set-party-support", "set-party-influence", "set-party-leader",
+        "create-power-bloc", "update-power-bloc", "set-power-bloc-influence",
+        "set-political-system", "set-government", "form-coalition", "leave-coalition",
+        "replace-leader", "set-strategy", "set-traits", "set-perceptions", "remove-perception",
+      ],
+    },
+    polityKey: { type: "string", minLength: 1 },
+    argsJson: { type: "string", minLength: 1 },
+  },
+  required: ["op", "polityKey", "argsJson"],
+  additionalProperties: false,
+};
+
+// Groups (runtime/groups.js): actors that are not countries, each controlling an
+// area of regions it does not own. One object discriminated by op, like
+// projectOpSchema — the friendliest shape for Gemini and for small local models.
+const groupOpSchema = {
+  type: "object",
+  description: "One change to a group — an actor that is not a country (a terrorist organisation, a cartel, a militia, a zombie outbreak) — or to the regions it controls.",
+  properties: {
+    op: {
+      type: "string",
+      enum: ["create", "update", "dissolve", "take", "release"],
+      description: "create a group; update its description, colour or name; dissolve it (the group and its area are erased); take regions into its area; release regions from it (all of them when regionIds is empty).",
+    },
+    name: nonEmptyTextSchema("The group's exact name (a new one for create)."),
+    newName: textSchema("update only: the group's new name."),
+    description: textSchema("What the group is and does: for create, or when it changes."),
+    color: textSchema("#RRGGBB tint for its area; optional."),
+    regionIds: stringArraySchema("The regions it takes (create/take) or releases, each by NAME as the map spells it: \"region: Aleppo\"."),
+    note: textSchema("Brief reason."),
+  },
+  required: ["op", "name"],
+  additionalProperties: false,
+};
+
+const impactsSchema = {
+  type: "object",
+  description: "World-state effects; include only the arrays that apply.",
+  properties: {
+    actionIds: stringArraySchema("Player action ids this event resolves."),
+    createdChats: {
+      type: "array",
+      description: "Chats this event opens toward the player.",
+      items: createdChatSchema,
+    },
+    polityChanges: {
+      type: "array",
+      description: "Polity changes.",
+      items: polityChangeSchema,
+    },
+    politicalActorOps: {
+      type: "array",
+      description: "Canonical government, leader, party and strategy mutations.",
+      items: politicalActorImpactOpSchema,
+    },
+    regionTransfers: {
+      type: "array",
+      description:
+        "Ownership changes: REQUIRED whenever the text says territory changed hands, one entry per "
+        + "region, or the map will not match the story.",
+      items: regionTransferSchema,
+    },
+    regionControlOps: {
+      type: "array",
+      description:
+        "DE-FACTO control, not sovereignty: control = capture or occupation; contest = an active front; "
+        + "clear_contest = a ceasefire, withdrawal or settlement ends it.",
+      items: regionControlOpSchema,
+    },
+    unitOps: {
+      type: "array",
+      description: "Military unit operations.",
+      items: unitOpSchema,
+    },
+    markerOps: {
+      type: "array",
+      description: "Structures built, destroyed or renamed, and a city's new population, whenever the event changes a named place.",
+      items: markerOpSchema,
+    },
+    spyOps: {
+      type: "array",
+      description: "The player's own espionage orders this event carries out (deploy or recall an agent), only when their actions or a chat ordered it.",
+      items: spyOpSchema,
+    },
+    institutionLifecycleOps: {
+      type: "array",
+      description:
+        "Institution acts of AI-controlled governments in this event (found/invite/apply/respond/withdraw, discipline, dissolution), each judged by PWv2, relations and the institution's purpose/scope/obligations. Never make a sovereign membership decision for the human player; an invitation to the player is allowed, and the player answers it.",
+      items: institutionLifecycleImpactOpSchema,
+    },
+    reports: {
+      type: "array",
+      description:
+        "Documents this event produces (a secret protocol, a letter, an assessment, a treaty's articles), "
+        + "held by the polities named in each. Most events have none.",
+      items: reportOpSchema,
+    },
+    regionClaims: {
+      type: "array",
+      description:
+        "Territory CLAIMED but not held: the region shows as disputed and the border stays.",
+      items: regionClaimSchema,
+    },
+    strikes: {
+      type: "array",
+      description: "Missiles and bombing runs this event tells of, one line each: side~weapon~from~target~count~shot down.",
+      items: { type: "string" },
+    },
+    groupOps: {
+      type: "array",
+      description:
+        "Groups (actors that are not countries) founded, changed, erased, or taking or losing regions; "
+        + "the regions stay their countries'.",
+      items: groupOpSchema,
+    },
+    projectOps: {
+      type: "array",
+      description:
+        "Changes to the Projects & Operations board. Use whenever the event starts, "
+        + "advances, sets back, completes or ends a multi-round effort - a research "
+        + "or industrial programme, a construction project, a military or covert "
+        + "operation, a sustained political campaign - so the board matches the "
+        + "story. Prefer updating a running project over starting a duplicate.",
+      items: projectOpSchema,
+    },
+  },
+  additionalProperties: false,
+};
+
+// The same impacts, minus the board. A jump no longer moves projects inline: it
+// writes the story, and the separate `projects` task reads that story and moves
+// the board to match (PROJECTS_SCHEMA), attaching its ops back onto these very
+// events before anything is written.
+//
+// So this only narrows what the MODEL is asked to produce in a jump. The data
+// path is unchanged — applyEventImpactsToWorld still reads impacts.projectOps,
+// which is exactly how the attached ops get applied. The game master keeps the
+// full impacts object, since a direct "make this happen" command is one call
+// with no separate pass to hand the work to.
+// A few impact families have detailed field semantics duplicated verbatim in
+// ACTIONS_REFERENCE, which is present on every normal jump. Keep the jump tool
+// schema focused on shape while preserving each family's root description.
+// This compaction is jump-only: the authoritative/internal schemas (including
+// Game Master) retain their full descriptions. Validation is unchanged because
+// descriptions are annotations, not constraints.
+// Only a string annotation goes: a field that is itself called "description"
+// (groupOps has one) is a schema object inside `properties` and must survive,
+// or additionalProperties false turns every op that fills it into a failed turn.
+const stripNestedSchemaDescriptions = (schema) => {
+  if (Array.isArray(schema)) return schema.map(stripNestedSchemaDescriptions);
+  if (!schema || typeof schema !== "object") return schema;
+  return Object.fromEntries(
+    Object.entries(schema)
+      .filter(([key, value]) => !(key === "description" && typeof value === "string"))
+      .map(([key, value]) => [key, stripNestedSchemaDescriptions(value)]),
+  );
+};
+
+const compactJumpImpactSchema = (schema) => ({
+  ...stripNestedSchemaDescriptions(schema),
+  ...(schema?.description ? { description: schema.description } : {}),
+});
+
+const JUMP_COMPACT_IMPACT_DESCRIPTIONS = new Set([
+  "markerOps",
+  "institutionLifecycleOps",
+  "groupOps",
+]);
+
+const jumpImpactsSchema = {
+  ...impactsSchema,
+  properties: Object.fromEntries(
+    Object.entries(impactsSchema.properties)
+      .filter(([key]) => key !== "projectOps")
+      .map(([key, schema]) => [
+        key,
+        JUMP_COMPACT_IMPACT_DESCRIPTIONS.has(key) ? compactJumpImpactSchema(schema) : schema,
+      ]),
+  ),
+};
+
+// ---- The folded time skip -------------------------------------------------------
+// A skip is ONE request (requestBudget.js): no second request checks its events
+// afterwards, so each event carries every consequence itself, the board
+// included, and what used to be asked after it rides at the end of the same
+// answer. The contract a skip is SENT is the lean one above plus up to three
+// things, added per call by foldJumpTool below:
+//   impacts.projectOps   the board, moved by the event that moved it;
+//   agentReports         one report per agent that is due one, when any is;
+//   history              the history document, when a fold is due.
+// The lean contract alone is what a skip is sent only when a provider refused
+// the folded one, and the checks then follow as one request of their own. The
+// schema an answer is VALIDATED against (JUMP_FORWARD_SCHEMA) accepts both, so
+// neither answer costs a turn its schema check; gameplay.js decides what each
+// skip does with the extra fields.
+//
+// The board's op is the board's own (projectOpSchema) without the fields an
+// event never sets: the priority is the player's dial, the links and the map
+// focus are the board's bookkeeping, the nested spelling of a create is
+// tolerance for a habit this contract never teaches, and a completion's effects
+// (onComplete) are the completing event's own impacts here, since that event
+// moves the map itself. Fewer optional fields is also less grammar for a
+// provider that compiles the schema (geminiSchema.js), on a contract every
+// event of every skip carries. Its field notes are in the prompt
+// ([Projects & Operations]), as the other compact families' are.
+//
+// Its checkpoints are the ones the rules teach, too: a milestone op's
+// {title, date, status} (and the id of one that exists), and a create's plan as
+// [{title, date}]. A recurring checkpoint (`repeat`) and a checkpoint's note are
+// the board pass's and the Game Master's to set; offered here they were the
+// same sub-schema twice over on every event, some 400 characters of a contract
+// held under the size Gemini takes (foldedSkipSent.test.js).
+const FOLDED_PROJECT_OP_OMITS = new Set(["priority", "startedAt", "linkedUnitIds", "linkedMarkerIds", "focus", "project", "onComplete"]);
+const FOLDED_MILESTONE_OMITS = new Set(["repeat", "note"]);
+const foldedMilestoneSchema = {
+  ...projectMilestoneSchema,
+  properties: Object.fromEntries(
+    Object.entries(projectMilestoneSchema.properties).filter(([key]) => !FOLDED_MILESTONE_OMITS.has(key)),
+  ),
+};
+const foldedMilestonePlanSchema = {
+  type: "array",
+  items: {
+    type: "object",
+    properties: { title: projectMilestoneSchema.properties.title, date: projectMilestoneSchema.properties.date },
+    required: ["title"],
+    additionalProperties: false,
+  },
+};
+
+const foldedProjectOpsSchema = compactJumpImpactSchema({
+  type: "array",
+  description: "The board ops of THIS event; rules under [Projects & Operations]. Most events have none.",
+  items: {
+    ...projectOpSchema,
+    properties: Object.fromEntries(
+      Object.entries(projectOpSchema.properties)
+        .filter(([key]) => !FOLDED_PROJECT_OP_OMITS.has(key))
+        .map(([key, schema]) => [key, key === "milestone" ? foldedMilestoneSchema : key === "milestones" ? foldedMilestonePlanSchema : schema]),
+    ),
+  },
+});
+
+// What the validation schema accepts under an event's impacts: the lean jump
+// impacts, and the board's op whole, so a folded answer and a habit both pass.
+const jumpAnswerImpactsSchema = {
+  ...jumpImpactsSchema,
+  properties: { ...jumpImpactsSchema.properties, projectOps: impactsSchema.properties.projectOps },
+};
+
+// The field a folded skip's agents' reports come back in (gameplay.js).
+export const AGENT_REPORTS_FIELD = "agentReports";
+
+// And the one its fold of the history document comes back in, when one is due
+// (historyConsolidation.js buildSkipHistoryJob).
+export const HISTORY_FIELD = "history";
+// What a folded skip with no fold due is told, last, where the job would be
+// (gameplay.js buildJumpLiveState). The function offers the field on every turn
+// (a function that changed on the turns a fold rides would throw the
+// provider's cached prompt away on each of them, functions and opening alike),
+// and flash-lite filled it on 3 skips of 4 that had no job (the quality A/B of
+// 2026-11-07): an answer the game throws away, at the price of its output
+// tokens. One line in the live part costs less than either.
+export const NO_SKIP_HISTORY_JOB = `No history job rides on this answer: leave the "${HISTORY_FIELD}" field out. Anything written in it is thrown away.`;
+
+// And Rostra's posts of the period (runtime/socialFeed.js readSkipPosts): the
+// people who make the news on its events, their answers to the player's posts,
+// and now and then one about nothing in world affairs. They ride in the one
+// answer a skip already gives, so the social network costs no request. The
+// shape SENT is below; the answer is read against a loose one, as the agents'
+// reports are, since each post is read on its own when the turn is written and
+// a malformed one costs that post, never the turn. The field notes are in the
+// prompt ([Social Media]), as the ledgers' are.
+export const SOCIAL_POSTS_FIELD = "socialPosts";
+const SOCIAL_POSTS_SENT_SCHEMA = {
+  type: "array",
+  description: "Social media posts of the period; rules under [Social Media].",
+  items: {
+    type: "object",
+    properties: {
+      author: { type: "string" },
+      role: { type: "string" },
+      country: { type: "string" },
+      date: { type: "string" },
+      text: { type: "string" },
+      quote: { type: "string" },
+      offTopic: { type: "boolean" },
+    },
+    required: ["author", "text"],
+    additionalProperties: false,
+  },
+};
+
+// And what the public answered to the player's open Rostra polls
+// (runtime/socialFeed.js readSkipPollResults), sent only while one is open
+// (withSocialPosts), so a skip with none asks for nothing more. Read as the
+// posts are: an entry that names no open poll changes nothing.
+export const POLL_RESULTS_FIELD = "pollResults";
+const POLL_RESULTS_SENT_SCHEMA = {
+  type: "array",
+  description: "Votes on the player's open polls; rules under [Social Media]. Empty if none.",
+  items: {
+    type: "object",
+    properties: {
+      poll: { type: "string" },
+      shares: { type: "array", items: { type: "number" } },
+      votes: { type: "number" },
+      consensus: { type: "string" },
+    },
+    required: ["poll", "shares"],
+    additionalProperties: false,
+  },
+};
+
+// Category tags (runtime/eventTags.js): the timeline's filter chips.
+const eventTagsSchema = {
+  type: "array",
+  description: "Up to three of: Military, Diplomacy, Economy, Politics, Culture, Disaster.",
+  items: { type: "string", enum: [...EVENT_TAG_ENUM] },
+  maxItems: MAX_EVENT_TAGS,
+};
+
+const eventQuoteSchema = {
+  type: "object",
+  description: "Optional quotation shown beneath the event prose. Use this instead of putting a Markdown blockquote in description.",
+  properties: {
+    text: nonEmptyTextSchema("The quotation itself, without surrounding quotation marks."),
+    speaker: textSchema("Speaker name or human-readable attribution, when known."),
+    role: textSchema("Speaker role/title, when known."),
+  },
+  required: ["text"],
+  additionalProperties: false,
+};
+
+// Timeline jumps carry this schema on every generated event, so keep the provider
+// contract compact while preserving the full quotation guidance for Game Master.
+// Runtime normalization still enforces the same canonical {text,speaker,role}
+// shape after either transport.
+const jumpEventQuoteSchema = {
+  type: "object",
+  description: "Optional direct quotation; keep it out of description.",
+  properties: {
+    text: { type: "string", minLength: 1 },
+    speaker: { type: "string" },
+    role: { type: "string" },
+  },
+  required: ["text"],
+  additionalProperties: false,
+};
+
+const eventSchema = {
+  type: "object",
+  description: "One dated campaign event produced by a timeline simulation.",
+  properties: {
+    // These say what the field is in as few words as say it: the jump's
+    // schema is held to a size (projectOpSchema.test.js), and `places` below
+    // took the room they gave up.
+    id: textSchema("Optional stable event id."),
+    date: textSchema("In-game date of the event."),
+    title: textSchema("The headline: one sentence saying what happened."),
+    description: textSchema("The story under the headline: what happened, how, where, by whom and with what result, told with its specifics - never the headline said again."),
+    // What later skips' history shows of the event once it is no longer the
+    // newest (promptContext.js buildEventHistoryText); optional in a save.
+    digest: textSchema("One line of at most 140 characters: what happened and what it changed, for the history later turns read."),
+    quote: jumpEventQuoteSchema,
+    importance: textSchema("Importance, normally minor or major."),
+    kind: textSchema("Event category, such as world, player, diplomacy, or military."),
+    tags: eventTagsSchema,
+    // Where the event happens, for its card's links and the camera
+    // (AI/eventPlaces.js). Each entry carries its kind; the long form of the
+    // rule is in the skip's own rules, so this only says what the field is.
+    places: {
+      type: "array",
+      description: "Where it happens, each with its kind: \"city: Kharkiv, country: Ukraine\", \"region: Crimea\", \"building: Camp Humphreys\". Map places only.",
+      maxItems: 4,
+      items: { type: "string" },
+    },
+    notable: {
+      type: "boolean",
+      description: "Whether it is important enough to stop an automatic jump.",
+    },
+    playerRelated: {
+      type: "boolean",
+      description: "Whether it directly concerns the player polity.",
+    },
+    // Never sent (withEventAudience); an answer that carries it is still read.
+    audience: {
+      type: "array",
+      description: "Secret only: the polities that know it.",
+      maxItems: 6,
+      items: { type: "string" },
+    },
+    warId: textSchema(
+      "The world.wars id when it declares, joins or ends a war or shows combat; blank otherwise.",
+    ),
+    combatants: {
+      type: "array",
+      description:
+        "For actual combat: the polities fighting in it, from both sides of warId.",
+      maxItems: 8,
+      items: nonEmptyTextSchema("One canonical belligerent polity name."),
+    },
+    impacts: jumpAnswerImpactsSchema,
+  },
+  required: ["date", "title", "description"],
+  additionalProperties: false,
+};
+
+// The event of the lean contract: no board (see "The folded time skip" above).
+const leanJumpEventSchema = {
+  ...eventSchema,
+  properties: { ...eventSchema.properties, impacts: jumpImpactsSchema },
+};
+
+const interactiveSchema = {
+  type: "object",
+  description: "The opening of an interactive event the player is about to play.",
+  properties: {
+    title: textSchema("Short title of the interactive event."),
+    premise: textSchema("Stable premise and stakes of the scene."),
+    opening: textSchema("Immersive opening state requiring player input."),
+    choices: {
+      type: "array",
+      description: "Two to five distinct choices available to the player.",
+      minItems: 2,
+      maxItems: 5,
+      items: nonEmptyTextSchema("One player choice."),
+    },
+  },
+  required: ["title", "premise", "opening", "choices"],
+  additionalProperties: false,
+};
+
+export const ACTIONS_SCHEMA = {
+  type: "object",
+  description: "Strategic topics of concern and concrete actions available under each topic.",
+  properties: {
+    topics: {
+      type: "array",
+      description: "Current strategic topics of concern.",
+      minItems: 1,
+      items: {
+        type: "object",
+        properties: {
+          id: textSchema("Optional stable topic identifier."),
+          title: textSchema("Short title naming the concern."),
+          description: textSchema("Why the concern matters now."),
+          actions: {
+            type: "array",
+            description: "Concrete actions addressing this concern.",
+            minItems: 1,
+            items: actionSchema,
+          },
+        },
+        required: ["title", "description", "actions"],
+        additionalProperties: false,
+      },
+    },
+  },
+  required: ["topics"],
+  additionalProperties: false,
+};
+
+export const JUMP_FORWARD_SCHEMA = {
+  type: "object",
+  description: "Timeline jump with dated events and campaign changes.",
+  properties: {
+    events: {
+      type: "array",
+      description: "Events in this period.",
+      items: eventSchema,
+    },
+    stopDate: textSchema("Simulation stop date."),
+    summary: textSchema("Concise period summary."),
+    clearActions: {
+      type: "boolean",
+      description: "Whether planned actions resolved; omitted means true.",
+    },
+    // No scene (the `catalyst` a skip used to write): a scene is played only
+    // from an interactive event a skip offers, which costs the skip nothing
+    // (runtime/interactiveOffer.js). A skip used to propose one every time,
+    // into a save nothing showed it from.
+    diplomaticOutreach: {
+      type: "array",
+      description: "Independent outreach to the player; empty when none.",
+      items: outreachChatSchema,
+    },
+    // The peaces two countries nobody plays made (peacePrompt.js
+    // PEACE_TREATIES_FIELD), a line each, read by peaceTerms.js readTreatyLines.
+    peaceTreaties: {
+      type: "string",
+      description: "Peace between countries nobody plays; format in prompt. Empty if none.",
+    },
+    // The canonical ledgers (nativeWarLedger.js, nativeDiplomaticDirector.js)
+    // travel as compact text lines rather than nested objects: a large nested
+    // schema is exactly what Gemini function calling and strict tool modes
+    // choke on, and the line formats are taught in the live prompt.
+    storylineUpdates: {
+      type: "string",
+      description: "Storylines; format in prompt. Empty if none.",
+    },
+    warUpdates: {
+      type: "string",
+      description: "Wars; format in prompt. Empty if none.",
+    },
+    relationUpdates: {
+      type: "string",
+      description: "Relations; format in prompt. Empty if none.",
+    },
+    agreementUpdates: {
+      type: "string",
+      description: "Agreements; format in prompt. Empty if none.",
+    },
+    puppetUpdates: {
+      type: "string",
+      description: "Subordination; format in prompt. Empty if none.",
+    },
+    politicalClaims: {
+      type: "string",
+      description: "Political claims; format in prompt. Empty if none.",
+    },
+    // The battlefields' orders (nativeFrontLedger.js), the same kind of text
+    // transport. In the contract a skip is SENT only while the game fights its
+    // land wars on battlefields (withFrontOrders); the answer is read either way.
+    [FRONT_ORDERS_FIELD]: {
+      type: "string",
+      description: "Fronts; format in prompt. Empty if none.",
+    },
+    // The figures the war needs of a country that fights and has none
+    // (warFiguresPrompt.js), a line a country. SENT with fronts on, after the
+    // battlefields' orders (withWarFigures); read either way, loosely.
+    [WAR_FIGURES_FIELD]: {
+      type: "string",
+      description: "War figures; format in prompt. Empty if none.",
+    },
+    // A folded skip's agents' reports (see "The folded time skip" above). Loose
+    // here on purpose: each report is checked against the agents' own schema
+    // (SPY_INTERCEPT_SCHEMA) when it is filed, so a malformed one costs that
+    // report and never the turn. The contract a skip is SENT declares the shape
+    // in full, and only when an agent is due (foldJumpTool).
+    spiesOnPlayer: {
+      type: "string",
+      description: "Spies; format in prompt. Empty if none.",
+    },
+    [AGENT_REPORTS_FIELD]: {
+      type: "array",
+      description: "The player's agents' reports: one per agent listed under [Agents' Reports], and only when that block is present.",
+      items: { type: "object" },
+    },
+    // A folded skip's fold of the history document. Loose for the same reason:
+    // it is judged when it is read (historyConsolidation.js
+    // judgeSkipHistoryAnswer), and a poor one costs that fold, which waits for
+    // the next skip, and never the turn.
+    [HISTORY_FIELD]: {
+      type: "object",
+      description: "The history job's answer, only when the prompt carries that job.",
+    },
+    [SOCIAL_POSTS_FIELD]: {
+      type: "array",
+      description: "Social media posts of the period.",
+      items: { type: "object" },
+    },
+    // Anything at all: each entry is read on its own (socialFeed.js
+    // readSkipPollResults), and one the model wrote oddly costs that poll its
+    // answer this time, never the turn.
+    [POLL_RESULTS_FIELD]: {
+      description: "The public's votes on the player's open polls.",
+    },
+  },
+  // clearActions is deliberately NOT required: simulateTimelineJump already
+  // reads it as `payload?.clearActions !== false`, so a missing value already
+  // means "resolved" everywhere it's consumed. Some models (field report: an
+  // openai-compatible endpoint) reliably omit it even after being told
+  // exactly which field is missing on the one retry this task gets — with it
+  // required, that omission failed validation and threw away an otherwise
+  // complete, correct turn (real events, a real summary) to the fallback for
+  // a boolean nothing downstream needed present in the first place.
+  required: ["events", "stopDate", "summary"],
+  additionalProperties: false,
+};
+
+export const AUTO_JUMP_FORWARD_SCHEMA = JUMP_FORWARD_SCHEMA;
+
+// What a skip's answer is CHECKED against (validateGameplayPayload), never sent: the
+// same, but a ledger may also be a list of records, as a record written on an
+// event is put back into it (jumpAnswerShelves.js) and its readers take either.
+const JUMP_ANSWER_CHECKED_SCHEMA = {
+  ...JUMP_FORWARD_SCHEMA,
+  properties: {
+    ...JUMP_FORWARD_SCHEMA.properties,
+    ...Object.fromEntries(ANSWER_LEDGER_KEYS.map((key) => [key, {
+      anyOf: [
+        JUMP_FORWARD_SCHEMA.properties[key],
+        { type: "array", items: { anyOf: [{ type: "string" }, { type: "object" }] } },
+      ],
+    }])),
+  },
+};
+
+// The lean contract, which foldJumpTool adds to: the answer schema without the
+// board, the agents' reports and the history, and with the social posts' shape.
+const JUMP_FORWARD_LEAN_SCHEMA = (() => {
+  const {
+    [AGENT_REPORTS_FIELD]: _agentReports,
+    [HISTORY_FIELD]: _history,
+    [FRONT_ORDERS_FIELD]: _frontOrders,
+    [WAR_FIGURES_FIELD]: _warFigures,
+    [SOCIAL_POSTS_FIELD]: _socialPosts,
+    [POLL_RESULTS_FIELD]: _pollResults,
+    ...properties
+  } = JUMP_FORWARD_SCHEMA.properties;
+  return {
+    ...JUMP_FORWARD_SCHEMA,
+    properties: {
+      ...properties,
+      events: { ...properties.events, items: leanJumpEventSchema },
+      [SOCIAL_POSTS_FIELD]: SOCIAL_POSTS_SENT_SCHEMA,
+    },
+  };
+})();
+
+// The bounded semantic geography pass: place wording that exact matching could
+// not resolve, mapped onto the losing side's real regions, or UNRESOLVED.
+const geographyResolutionSchema = {
+  type: "object",
+  description:
+    "One conservative mapping from an unresolved human place/area label to the current map's real region ids. "
+    + "This is geography only: it never decides conquest, ownership, sovereignty, or whether the transfer should happen.",
+  properties: {
+    index: {
+      type: "integer",
+      minimum: 0,
+      description: "Index of the supplied unresolved geography item.",
+    },
+    status: {
+      type: "string",
+      enum: ["RESOLVED", "UNRESOLVED"],
+      description: "RESOLVED only when the supplied candidate region list supports a high-confidence geographic mapping.",
+    },
+    relation: {
+      type: "string",
+      enum: [
+        "REGION_ALIAS",
+        "CITY_CONTAINING_REGION",
+        "HISTORICAL_AREA",
+        "TRANSLATED_AREA",
+        "UNRESOLVED",
+      ],
+      description:
+        "Why the source label maps to the selected region ids. REGION_ALIAS and CITY_CONTAINING_REGION normally select one id; "
+        + "HISTORICAL_AREA or TRANSLATED_AREA may select several when the named area genuinely spans several supplied regions.",
+    },
+    regionIds: {
+      type: "array",
+      description:
+        "Exact region ids copied ONLY from the supplied candidateRegions list. Empty when status is UNRESOLVED.",
+      items: { type: "string" },
+    },
+    confidence: {
+      type: "number",
+      minimum: 0,
+      maximum: 1,
+      description: "Confidence that the source label and selected region ids refer to the same geography.",
+    },
+    reason: textSchema("Brief geography-only reason. Do not discuss who should own or control the territory."),
+  },
+  required: ["index", "status", "relation", "regionIds", "confidence", "reason"],
+  additionalProperties: false,
+};
+
+export const GEOGRAPHY_RESOLVER_SCHEMA = {
+  type: "object",
+  description:
+    "Conservative geography-only resolution for regionTransfers that failed exact map-name matching.",
+  properties: {
+    resolutions: {
+      type: "array",
+      description: "Exactly one resolution for each supplied unresolved item index.",
+      items: geographyResolutionSchema,
+    },
+  },
+  required: ["resolutions"],
+  additionalProperties: false,
+};
+
+// The native territory director's answer: de-facto control operations to attach
+// to the turn's events. It may never invent a legal transfer.
+export const TERRITORY_DIRECTOR_SCHEMA = {
+  type: "object",
+  description:
+    "A conservative post-simulation territorial-front repair pass. It may add de-facto regionControlOps but may not invent legal sovereignty changes.",
+  properties: {
+    eventOrders: {
+      type: "array",
+      description: "De-facto control operations to attach to supplied event indexes.",
+      items: {
+        type: "object",
+        properties: {
+          eventIndex: { type: "integer", minimum: 0 },
+          regionControlOps: {
+            type: "array",
+            items: regionControlOpSchema,
+          },
+          reason: textSchema("Short reason these control-state changes are required for map continuity."),
+        },
+        required: ["eventIndex", "regionControlOps"],
+        additionalProperties: false,
+      },
+    },
+    summary: textSchema("Short summary of territorial-front state reconciliation."),
+  },
+  required: ["eventOrders", "summary"],
+  additionalProperties: false,
+};
+
+// Persistent storylines (nativeWorldDirector.js). On a jump they travel as
+// compact text lines like the other ledgers; this object form is the
+// worldMotionRepair tool's answer for exactly one existing storyline.
+const storylineUpdateSchema = {
+  type: "object",
+  description:
+    "One semantic persistent-storyline update. Do not provide event indexes/ids; native Javascript binds causal events.",
+  properties: {
+    id: nonEmptyTextSchema("Stable storyline id. Reuse an existing id when advancing an existing process."),
+    status: {
+      type: "string",
+      enum: ["active", "dormant", "resolved"],
+      description: "Current process status.",
+    },
+    pressure: {
+      type: "integer",
+      minimum: 0,
+      maximum: 100,
+      description: "Current structural pressure, 0-100.",
+    },
+    momentum: {
+      type: "integer",
+      minimum: 0,
+      maximum: 100,
+      description: "Current tendency to keep developing without a new external shove, 0-100.",
+    },
+    startedDate: textSchema("YYYY-MM-DD date when the process began, when known."),
+    kind: nonEmptyTextSchema("Short process category such as war, crisis, revolution, diplomacy, politics, or economy."),
+    title: nonEmptyTextSchema("Concise persistent process title."),
+    participants: {
+      type: "array",
+      maxItems: 12,
+      description: "Canonical polity participants involved in this persistent process. This list is cumulative on update: include newly involved actors; omission does not remove existing participants. Use exact current polity names.",
+      items: nonEmptyTextSchema("One current canonical polity."),
+    },
+    state: nonEmptyTextSchema("Semantic state through the current stop date: what is true now and why the process remains active/dormant/resolved."),
+  },
+  required: ["id", "status", "pressure", "momentum", "kind", "title", "participants", "state"],
+  additionalProperties: false,
+};
+
+export const WORLD_MOTION_REPAIR_SCHEMA = {
+  type: "object",
+  description:
+    "One narrow semantic repair for exactly one already-existing persistent storyline. "
+    + "No events, wars, relations, agreements, territory, units, chats, interactive events, or other world changes are allowed.",
+  properties: {
+    stopDate: nonEmptyTextSchema("Exact simulation stop date in YYYY-MM-DD form."),
+    storyline: storylineUpdateSchema,
+    summary: textSchema("Optional concise note explaining the repaired semantic movement."),
+  },
+  required: ["stopDate", "storyline", "summary"],
+  additionalProperties: false,
+};
+
+// Backstory events deliberately have NO impacts field: the scenario's world
+// state already reflects everything that happened before round one, so a
+// pre-game event is a record, never a change to apply.
+const pregameEventSchema = {
+  type: "object",
+  description: "One dated historical event from BEFORE the game's start date.",
+  properties: {
+    ref: nonEmptyTextSchema("Candidate-local event ref such as e1. Native code binds this to the persisted event id and never stores the ref."),
+    date: textSchema("Date the event occurred, strictly before the game start date."),
+    title: textSchema("Concise event headline."),
+    description: textSchema("Specific narrative description and its consequences."),
+    importance: textSchema("Importance label, normally minor or major."),
+    kind: textSchema("Event category, such as world, player, diplomacy, or military."),
+    tags: eventTagsSchema,
+  },
+  required: ["ref", "date", "title", "description"],
+  additionalProperties: false,
+};
+
+// The provider transport stays deliberately shallow, but the JSON text inside
+// canonicalUpdatesJson is now a semantic Round-Zero baseline candidate rather
+// than a replay of normal-turn lifecycle operations. Persistent ids, operation
+// verbs, event indexes and other engine bookkeeping are intentionally absent;
+// pregameBootstrapCompiler.js owns identity and persisted shapes.
+const PREGAME_SEMANTIC_FACT_KINDS = ["war", "relation", "agreement", "storyline", "puppet"];
+const PREGAME_AGREEMENT_TYPES = [
+  "alliance",
+  "mutual_defense",
+  "guarantee",
+  "non_aggression",
+  "friendship_consultation",
+  "trade_economic",
+  "military_cooperation",
+  "military_access",
+  "neutrality",
+  "peace_settlement",
+  "other",
+];
+
+const pregameWarAssessmentSchema = {
+  type: "object",
+  description: "Optional scheduler-facing assessment native code merges into the derived war storyline mirror.",
+  properties: {
+    pressure: { type: "integer", minimum: 0, maximum: 100 },
+    momentum: { type: "integer", minimum: 0, maximum: 100 },
+    state: textSchema("What is currently true about the conflict and why it remains unresolved."),
+  },
+  additionalProperties: false,
+};
+
+const pregameCanonicalFactSchema = {
+  type: "object",
+  description:
+    "One semantic Day-One fact. ref and sourceEventRefs are candidate-local only; native code owns every persistent id and lifecycle operation.",
+  properties: {
+    ref: nonEmptyTextSchema("Candidate-local fact ref such as f1. Never a persistent canonical id."),
+    kind: { type: "string", enum: PREGAME_SEMANTIC_FACT_KINDS },
+    sourceEventRefs: {
+      type: "array",
+      maxItems: 16,
+      items: nonEmptyTextSchema("Candidate-local pre-game event ref such as e2."),
+      description: "Optional provenance refs to events in this same answer.",
+    },
+
+    // War baseline.
+    title: textSchema("Human-readable title for a war, agreement or storyline when that family uses it."),
+    status: textSchema("War: active|ceasefire. Storyline: active|dormant."),
+    sideA: { type: "array", maxItems: 12, items: nonEmptyTextSchema("Current canonical polity name.") },
+    sideB: { type: "array", maxItems: 12, items: nonEmptyTextSchema("Current canonical polity name.") },
+    startedDate: textSchema("Known start date YYYY-MM-DD, or blank when genuinely unknown."),
+    note: textSchema("War baseline note."),
+    assessment: pregameWarAssessmentSchema,
+
+    // Relation baseline.
+    a: textSchema("First current canonical polity name for a bilateral relation."),
+    b: textSchema("Second current canonical polity name for a bilateral relation."),
+    score: { type: "integer", minimum: -100, maximum: 100 },
+    summary: textSchema("Bilateral political-climate summary."),
+
+    // Agreement baseline. Guarantee and military-access roles are directional.
+    type: { type: "string", enum: PREGAME_AGREEMENT_TYPES },
+    parties: { type: "array", maxItems: 12, items: nonEmptyTextSchema("Current canonical signatory polity name.") },
+    guarantor: textSchema("Guarantee issuer."),
+    beneficiary: textSchema("Guarantee beneficiary."),
+    grantor: textSchema("Military-access grantor."),
+    grantee: textSchema("Military-access grantee."),
+    reciprocal: { type: "boolean" },
+    terms: textSchema("Substantive agreement terms."),
+
+    // Non-war persistent process.
+    processKind: textSchema("Non-war process kind such as crisis, insurgency, diplomacy, politics or economy."),
+    participants: { type: "array", maxItems: 12, items: nonEmptyTextSchema("Current canonical polity name.") },
+    pressure: { type: "integer", minimum: 0, maximum: 100 },
+    momentum: { type: "integer", minimum: 0, maximum: 100 },
+    state: textSchema("What is currently true and why this non-war process remains unresolved."),
+    distinctFromWarRef: textSchema("Candidate-local war ref only when this independently justified process could otherwise look like that war."),
+
+    // Puppet/subordination baseline.
+    overlord: textSchema("Current canonical overlord polity name."),
+    puppet: textSchema("Current canonical subordinate polity name."),
+    puppetKind: { type: "string", enum: ["protectorate", "satellite", "client"] },
+    loyalty: { type: "integer", minimum: 0, maximum: 100 },
+    secrecy: { type: "string", enum: ["open", "covert"] },
+  },
+  required: ["ref", "kind"],
+  additionalProperties: false,
+};
+
+export const PREGAME_HISTORY_SCHEMA = {
+  type: "object",
+  description: "The pre-game backstory plus semantic Day-One baseline facts compiled natively into canonical state.",
+  properties: {
+    events: {
+      type: "array",
+      description: "Chronological events from before round one, oldest first.",
+      minItems: 1,
+      maxItems: 12,
+      items: pregameEventSchema,
+    },
+    summary: textSchema("One-paragraph summary of the era leading into the start date."),
+    canonicalUpdates: {
+      type: "array",
+      description:
+        "Semantic Day-One baseline facts. Persistent ids and lifecycle operations are forbidden; native code compiles these facts into the canonical ledgers.",
+      maxItems: 32,
+      items: pregameCanonicalFactSchema,
+    },
+  },
+  required: ["events", "summary", "canonicalUpdates"],
+  additionalProperties: false,
+};
+
+export const PREGAME_HISTORY_TRANSPORT_SCHEMA = {
+  type: "object",
+  description: "Compact provider transport for pre-game history and the Round-Zero canonical bootstrap.",
+  properties: {
+    eventsJson: textSchema("JSON array text for chronological pre-game event objects. Must contain at least one event."),
+    summary: textSchema("One-paragraph summary of the era leading into the start date."),
+    canonicalUpdatesJson: textSchema("JSON array text for semantic Day-One baseline facts. Use [] only when no qualifying state exists; never put persistent ids or lifecycle operations in these facts."),
+  },
+  required: ["eventsJson", "summary", "canonicalUpdatesJson"],
+  additionalProperties: false,
+};
+
+const parsePregameTransportArray = (value, field) => {
+  if (Array.isArray(value)) return value;
+  if (value === undefined || value === null) {
+    throw new Error(`$.${field} is required and must contain JSON array text.`);
+  }
+  const text = String(value).trim();
+  if (!text) {
+    throw new Error(`$.${field} must contain explicit JSON array text; blank is not the same as [].`);
+  }
+
+  const parseArray = (candidate) => {
+    const parsed = JSON.parse(candidate);
+    if (!Array.isArray(parsed)) throw new Error("decoded value is not an array");
+    return parsed;
+  };
+
+  try {
+    return parseArray(text);
+  } catch (strictError) {
+    // Gemini corrective tool calls can echo JSON-text fields with one extra
+    // quote-escaping layer (e.g. [{\"ref\":\"e1\"}]). This is a
+    // transport-only representation error: removing exactly one backslash
+    // before each quote recovers the same JSON value without inventing or
+    // rewriting any semantic fact. Only attempt it when the first object is
+    // visibly quote-escaped, so ordinary malformed JSON still fails closed.
+    if (/^\s*\[\s*\{\s*\\"/.test(text)) {
+      const deescaped = text.replace(/\\"/g, '"');
+      try {
+        return parseArray(deescaped);
+      } catch {
+        // Fall through to the existing bounded array salvage below.
+      }
+    }
+
+    const salvaged = extractJsonArray(text);
+    if (!Array.isArray(salvaged)) {
+      throw new Error(`$.${field} must contain valid JSON array text: ${strictError?.message || strictError}.`);
+    }
+    return salvaged;
+  }
+};
+
+const decodePregameTransportSection = (value, field) => {
+  try {
+    return { ok: true, value: parsePregameTransportArray(value, field), error: "" };
+  } catch (error) {
+    return { ok: false, value: null, error: String(error?.message || error || `Invalid ${field}.`) };
+  }
+};
+
+// Provider compatibility keeps the two large arrays as JSON text, but one bad
+// text field must not erase a valid sibling section. Return the independently
+// decoded sections even when the overall transport is invalid so the retry path
+// can preserve every section that already decoded cleanly.
+export const decodePregameHistoryTransportPayload = (value) => {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return { payload: value, error: "", validSections: {} };
+  }
+  const isTransport = Object.prototype.hasOwnProperty.call(value, "eventsJson")
+    || Object.prototype.hasOwnProperty.call(value, "canonicalUpdatesJson");
+  if (!isTransport) return { payload: value, error: "", validSections: {} };
+
+  const events = decodePregameTransportSection(value.eventsJson, "eventsJson");
+  const canonicalUpdates = decodePregameTransportSection(value.canonicalUpdatesJson, "canonicalUpdatesJson");
+  const summary = String(value.summary ?? "").trim();
+  const errors = [events.error, canonicalUpdates.error].filter(Boolean);
+  const validSections = {
+    ...(events.ok ? { events: events.value } : {}),
+    ...(canonicalUpdates.ok ? { canonicalUpdates: canonicalUpdates.value } : {}),
+    ...(Object.prototype.hasOwnProperty.call(value, "summary") && summary ? { summary } : {}),
+  };
+
+  return {
+    payload: {
+      events: events.value,
+      summary,
+      canonicalUpdates: canonicalUpdates.value,
+    },
+    error: errors.join(" "),
+    validSections,
+  };
+};
+
+
+const clonePregameTransportEntry = (entry) => {
+  if (!entry || typeof entry !== "object" || Array.isArray(entry)) return entry;
+  return {
+    ...entry,
+    ...(Array.isArray(entry.tags) ? { tags: [...entry.tags] } : {}),
+    ...(Array.isArray(entry.sourceEventRefs) ? { sourceEventRefs: [...entry.sourceEventRefs] } : {}),
+    ...(Array.isArray(entry.sideA) ? { sideA: [...entry.sideA] } : {}),
+    ...(Array.isArray(entry.sideB) ? { sideB: [...entry.sideB] } : {}),
+    ...(Array.isArray(entry.parties) ? { parties: [...entry.parties] } : {}),
+    ...(Array.isArray(entry.participants) ? { participants: [...entry.participants] } : {}),
+    ...(entry.assessment && typeof entry.assessment === "object" && !Array.isArray(entry.assessment)
+      ? { assessment: { ...entry.assessment } }
+      : {}),
+  };
+};
+
+export const mergePregameHistoryTransportSections = (payload, preserved = {}) => {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return payload;
+  const next = { ...payload };
+  if (Array.isArray(preserved.events)) next.events = preserved.events.map(clonePregameTransportEntry);
+  if (Array.isArray(preserved.canonicalUpdates)) {
+    next.canonicalUpdates = preserved.canonicalUpdates.map(clonePregameTransportEntry);
+  }
+  if (Object.prototype.hasOwnProperty.call(preserved, "summary")) next.summary = String(preserved.summary ?? "").trim();
+  return next;
+};
+
+// The idle-time diplomatic drip: while the player sits between jumps, a polity
+// may send a short note to their inbox. `chat: null` means nobody plausibly
+// would right now - silence is the common, correct answer.
+// The between-rounds world pulse. Still named idleDiplomacy because the task KEY
+// is stored in every game's frozen prompt pack and every scenario's prompts.json —
+// renaming it would orphan the player's own edits under a key nothing reads.
+export const IDLE_DIPLOMACY_SCHEMA = {
+  type: "object",
+  description:
+    "A quiet moment between rounds: at most one short unprompted diplomatic note, "
+    + "and at most two small unit movements that follow from the world as it already "
+    + "stands. All of it is optional, and silence is a normal answer.",
+  properties: {
+    chat: {
+      anyOf: [
+        { type: "null", description: "No polity would plausibly reach out right now." },
+        createdChatSchema,
+      ],
+    },
+    chatInstitutionId: {
+      anyOf: [
+        { type: "null", description: "No institution Council route requested." },
+        textSchema("Exact shared institution id when this note belongs in that institution's Council; otherwise empty or null."),
+      ],
+    },
+    unitOps: {
+      type: "array",
+      description:
+        "At most two unit operations. Prefer moving or re-posturing an EXISTING unit "
+        + "over spawning a new one. An empty array is the normal answer.",
+      maxItems: 2,
+      items: unitOpSchema,
+    },
+    sighting: {
+      anyOf: [
+        { type: "null", description: "Nothing worth reporting to the player." },
+        {
+          type: "object",
+          description:
+            "One short intelligence report, ONLY when the movement is inside or near "
+            + "the player's sphere and their services would plausibly have seen it.",
+          properties: {
+            title: nonEmptyTextSchema("Short headline, e.g. \"Naval build-up off Murmansk\"."),
+            description: nonEmptyTextSchema("One or two sentences in the voice of an intelligence report."),
+          },
+          required: ["title", "description"],
+          additionalProperties: false,
+        },
+      ],
+    },
+  },
+  // Only chat is required, so an answer in the old shape still validates.
+  required: ["chat"],
+  additionalProperties: false,
+};
+
+export const DESCRIPTION_TO_ACTION_SCHEMA = {
+  type: "object",
+  description: "One structured game command converted from the player's freeform intent.",
+  properties: {
+    title: textSchema("Short display title for the command."),
+    text: textSchema("Expanded command with enough detail for timeline simulation."),
+    kind: textSchema('Command kind: "action" unless the player explicitly asked to open a diplomatic chat.'),
+    invitees: stringArraySchema("Exact polity names invited to a chat; empty for a normal action."),
+    chatStarter: textSchema("Opening message for a chat; empty for a normal action."),
+  },
+  required: ["title", "text", "kind"],
+  additionalProperties: false,
+};
+
+// Whether a reply in the one-on-one thread between the player and their own
+// Overlord or Puppet makes, answers or settles a demand (runtime/demandCheck.js).
+// Both fields REQUIRED, the outcome from a fixed list: a demand used to be marked
+// by an optional hidden line in the reply, and a live run showed a model
+// understand a refusal and still leave that line off. A required choice cannot
+// be left off. The code accepts only the outcomes that side may give.
+export const DEMAND_CHECK_SCHEMA = {
+  type: "object",
+  description: "What the reply does about a demand between an overlord and its own puppet state.",
+  properties: {
+    outcome: {
+      type: "string",
+      enum: [...DEMAND_CHECK_OUTCOMES],
+      description: "Exactly one of the outcomes the request lists for this reply.",
+    },
+    summary: textSchema("One line: what is demanded (for demand) or what is offered instead (for alternative). Empty for any other outcome."),
+  },
+  required: ["outcome", "summary"],
+  additionalProperties: false,
+};
+
+// One turn of a diplomatic thread, acting for EVERY AI participant at once
+// (AI/chatActions.js). A four-way chat used to cost four requests for one
+// player message — one to pick the speaker, one per leader who answered — and
+// this is all of it in a single answer.
+//
+// Actors are named by their exact display name: an id would have to be shown
+// and copied, and the model already has the names in front of it. `pollRef` and
+// `optionRef` are the batch's OWN labels for a poll it invents, so it can be
+// created and voted in the same answer; the engine mints the real ids.
+// ONE object with a `type` enum and all-optional fields, exactly as
+// projectOpSchema is, and for a harder reason: Gemini refuses a function
+// declaration whose anyOf has more than six branches outright (400 "Request
+// contains an invalid argument", bisected against the live API — six branches
+// passed, seven did not), and this vocabulary has eight. Nothing is lost:
+// what each type actually needs is enforced by normalizeChatAction
+// (AI/chatActions.js) before a single action is applied, and a malformed one
+// costs only itself.
+const chatActionSchema = {
+  type: "object",
+  description: "One action by one AI participant. Fill the fields that type needs and leave the rest out.",
+  properties: {
+    type: {
+      type: "string",
+      description:
+        "send_message = speak. add_reaction = react to a message instead of speaking. rename_chat = the conversation has become about something else. "
+        + "add_member / remove_member = bring a polity in, or put one out. create_poll = call a conversational binding poll. add_poll_option / poll_vote operate on that poll. "
+        + `${INSTITUTION_CHAT_ACTION_KINDS.join(" / ")} are ONLY for a formal institutional channel and are the only chat actions that can alter its legal governance state. Live institution invitation/application decisions use the top-level lifecycleResponsesJson field instead of the chat action union so Gemini receives a smaller function declaration; native lifecycle law still decides what changes canonically.`,
+      enum: ["send_message", "add_reaction", "rename_chat", "add_member", "remove_member", "create_poll", "add_poll_option", "poll_vote", ...INSTITUTION_CHAT_ACTION_KINDS],
+    },
+    actorName: nonEmptyTextSchema("The AI participant acting, by exact display name. NEVER a human-controlled one."),
+    content: textSchema("send_message: spoken message only, in the actor's own voice, written TO the others (never the player's words, never addressed to the actor's own government, capital or leader). Match the length and tone of what it answers. actorName already identifies the speaker; never prefix content with the polity name plus a colon or dash."),
+    targetEntryId: textSchema("add_reaction: the id of the message reacted to, copied from the transcript."),
+    emoji: textSchema("add_reaction: one emoji."),
+    title: textSchema("rename_chat: the new title."),
+    targetName: textSchema("add_member / remove_member: the polity, by exact FULL name. Never a human-controlled participant."),
+    pollRef: textSchema("create_poll: your own short label for the poll, so you can vote on it in this same answer. add_poll_option / poll_vote: that label, or the id of a poll already open."),
+    question: textSchema("create_poll: the binding question — a treaty, an armistice, war credits, a conference resolution. Never a mood check."),
+    options: {
+      type: "array",
+      description: "create_poll: two or more choices to vote on.",
+      items: {
+        type: "object",
+        properties: {
+          optionRef: nonEmptyTextSchema("Your own short label for this option."),
+          label: nonEmptyTextSchema("What it says on the ballot."),
+        },
+        required: ["optionRef", "label"],
+        additionalProperties: false,
+      },
+    },
+    optionRef: textSchema("add_poll_option: your own label for the new choice. poll_vote: the option's ref, or the exact label of an option already open."),
+    label: textSchema("add_poll_option: what the new choice says on the ballot."),
+    allowCustom: { type: "boolean", description: "create_poll: whether a participant may add a choice of its own." },
+    proposalId: textSchema("institution_*: canonical proposal id copied from the formal institutional governance block."),
+    proposalType: textSchema("institution_lodge_proposal: proposal type, normally resolution unless the formal governance block permits another type."),
+    summary: textSchema("institution_lodge_proposal: concise formal proposal summary."),
+    amendmentId: textSchema("institution_resolve_amendment: canonical amendment id copied from the formal governance block."),
+    amendmentText: textSchema("institution_amendment: exact formal amendment text."),
+    amendmentStatus: textSchema("institution_resolve_amendment: accepted, rejected, or withdrawn."),
+    voteChoice: textSchema("institution_vote: yes, no, abstain, or veto. Veto is valid only where the charter grants it."),
+    reason: textSchema("institution_vote: optional concise public ballot rationale."),
+  },
+  required: ["type", "actorName"],
+  additionalProperties: false,
+};
+
+export const CHAT_ACTIONS_SCHEMA = {
+  type: "object",
+  description: "One turn of a diplomatic conversation, acting for every AI-controlled participant at once, in the order it happens.",
+  properties: {
+    actions: {
+      type: "array",
+      description: "The actions, in order. An empty list is a valid answer: silence is an answer.",
+      // Formal institution maintenance may need one ballot per member (NATO-
+      // sized councils included). Ordinary chat remains prompt-bounded; native
+      // authority still validates every action independently.
+      maxItems: 48,
+      items: chatActionSchema,
+    },
+    memorySummary: textSchema("The thread's rolling memory, rewritten: what has been agreed, threatened, offered and left unresolved. Two or three sentences."),
+    // What a government at war with the player decides of peace, where a [Peace]
+    // block asks for it (AI/warStatsPrompt.js describePeaceTalk).
+    peaceAnswers: textSchema("Only where a [Peace] block asks: each government's decision on peace, a line each. Empty otherwise."),
+    lifecycleResponsesJson: textSchema(`Institution invitation/application decisions as JSON array text. Each object: {actorName, caseId, decision, reason?, terms?}. decision is ${INSTITUTION_LIFECYCLE_DECISIONS.slice(0, -1).join(", ")}, or ${INSTITUTION_LIFECYCLE_DECISIONS.at(-1)}. Use [] when this is not a lifecycle negotiation.`),
+  },
+  required: ["actions"],
+  additionalProperties: false,
+};
+
+// The history's tiers, entry by entry (runtime/historyTiers.js): the shapes the
+// consolidator and a skip's history fold both answer in. Every entry is judged
+// when it is read (historyConsolidation.js judgeHistoryTiers), so the shapes
+// carry no descriptions; but each names its fields, because Gemini answers an
+// object with none as {} (the quality A/B of 2026-11-07: every year and canon
+// fact of a skip's fold came back empty).
+const HISTORY_YEAR_ITEM = { type: "object", properties: { year: { type: "integer" }, text: { type: "string" } }, required: ["year", "text"] };
+const HISTORY_CANON_ITEM = {
+  type: "object",
+  properties: {
+    date: { type: "string" },
+    kind: { type: "string", enum: [...CANON_KINDS] },
+    text: { type: "string" },
+    key: { type: "string" },
+  },
+  required: ["date", "kind", "text"],
+};
+const HISTORY_ERA_ITEM = { type: "object", properties: { from: { type: "integer" }, to: { type: "integer" }, text: { type: "string" } }, required: ["from", "to", "text"] };
+
+export const EVENT_CONSOLIDATOR_SCHEMA = {
+  type: "object",
+  description: "A continuity-safe summary of the supplied events and diplomatic chats, and the campaign's living history document revised to include them.",
+  properties: {
+    summary: textSchema("Concise history of the supplied period preserving major events, map changes, and diplomatic commitments."),
+    // The history in tiers (runtime/historyTiers.js), judged entry by entry
+    // when it is read (historyConsolidation.js), so loose here.
+    years: {
+      type: "array",
+      description: "A paragraph for each game year the supplied material covers: the whole paragraph as that year should read from now on.",
+      items: HISTORY_YEAR_ITEM,
+    },
+    canon: {
+      type: "array",
+      description: "New standing facts from the supplied material that must never fade (treaties, deaths, regime and border changes, office holders, wars begun or ended), each dated.",
+      items: HISTORY_CANON_ITEM,
+    },
+    eras: {
+      type: "array",
+      description: "Only where the directive asks: the earlier years condensed, the whole list, an era a paragraph.",
+      items: HISTORY_ERA_ITEM,
+    },
+    document: textSchema("Only for a directive that asks for a single document: the WHOLE history document as it should read from now on."),
+  },
+  required: ["summary"],
+  additionalProperties: false,
+};
+
+export const INTERACTIVE_CREATION_SCHEMA = interactiveSchema;
+
+export const INTERACTIVE_EXECUTOR_SCHEMA = {
+  type: "object",
+  description: "The next stage of an interactive event after applying the player's choice.",
+  properties: {
+    summary: textSchema("Narration of the player's action, reactions, and resulting situation."),
+    resolved: {
+      type: "boolean",
+      description: "Whether the interactive event has reached a definite conclusion.",
+    },
+    nextChoices: {
+      type: "array",
+      description: "Two to five choices for an unresolved next stage; empty when resolved.",
+      maxItems: 5,
+      items: nonEmptyTextSchema("One player choice."),
+    },
+    // The record of a scene that ends on this move, written with the move
+    // itself: without it, the scene cost a second request (interactiveSummary)
+    // just to condense what this answer had already concluded. Optional; a
+    // resolved answer without them falls back to that request (gameplay.js
+    // resolveInteractiveScene).
+    recordTitle: textSchema("Only when resolved is true: a concise headline for the whole finished interactive event as one campaign timeline event. Empty otherwise."),
+    recordDescription: textSchema("Only when resolved is true: a complete but concise account of the whole interactive event's outcome, as one campaign timeline event. Empty otherwise."),
+    recordImportance: textSchema("Only when resolved is true: the event's importance, normally major. Empty otherwise."),
+  },
+  required: ["summary", "resolved", "nextChoices"],
+  additionalProperties: false,
+};
+
+export const INTERACTIVE_SUMMARY_SCHEMA = {
+  type: "object",
+  description: "A finished interactive event condensed into one campaign timeline event.",
+  properties: {
+    title: textSchema("Concise event headline."),
+    description: textSchema("Complete but concise account of the interactive event's outcome."),
+    importance: textSchema("Event importance, normally major."),
+    // Land the Scene handed over by agreement (a treaty, cession, sale or trade).
+    // Land won in fighting is not a transfer: the territory Director marks it as
+    // occupied from the description.
+    regionTransfers: {
+      type: "array",
+      description: "Only regions whose legal sovereignty the Scene handed over by agreement (treaty, cession, sale, trade). Omit for anything won in fighting.",
+      maxItems: 12,
+      items: regionTransferSchema,
+    },
+  },
+  required: ["title", "description", "importance"],
+  additionalProperties: false,
+};
+
+const gmEventIndexesSchema = {
+  type: "array",
+  description: "0-based indexes into this GM transaction's events array.",
+  maxItems: 8,
+  items: { type: "integer", minimum: 0 },
+};
+
+const gmStorylineUpdateSchema = {
+  type: "object",
+  description: "One authoritative persistent world.storylines semantic update.",
+  properties: {
+    id: nonEmptyTextSchema("Stable storyline id. Reuse the existing id when advancing an existing process."),
+    status: { type: "string", enum: ["active", "dormant", "resolved"] },
+    pressure: { type: "integer", minimum: 0, maximum: 100 },
+    momentum: { type: "integer", minimum: 0, maximum: 100 },
+    startedDate: textSchema("YYYY-MM-DD date when the process began, when known."),
+    kind: nonEmptyTextSchema("Short process category such as crisis, politics, economy, war, revolution, or diplomacy."),
+    title: nonEmptyTextSchema("Concise persistent process title."),
+    participants: stringArraySchema("Canonical polity participants. Cumulative on update: include new actors; omitted prior actors remain. Full polity names only."),
+    eventIndexes: gmEventIndexesSchema,
+    state: nonEmptyTextSchema("What is true now and why the process remains active/dormant/resolved through the current game date."),
+  },
+  required: ["id", "status", "pressure", "momentum", "kind", "title", "participants", "eventIndexes", "state"],
+  additionalProperties: false,
+};
+
+const gmWarUpdateSchema = {
+  type: "object",
+  description: "One authoritative world.wars lifecycle operation.",
+  properties: {
+    id: nonEmptyTextSchema("Stable canonical war id. Reuse the existing id for an existing conflict."),
+    op: {
+      type: "string",
+      enum: ["start", "join-a", "join-b", "leave", "ceasefire", "resume", "end"],
+    },
+    actors: stringArraySchema("Polities acted on by this operation. Full polity names only."),
+    opponents: stringArraySchema("Opposing side for a new war or when otherwise useful. Full polity names only."),
+    eventIndexes: gmEventIndexesSchema,
+    note: textSchema("Brief canonical reason for the belligerency change."),
+  },
+  required: ["id", "op", "actors", "opponents", "eventIndexes", "note"],
+  additionalProperties: false,
+};
+
+const gmRelationUpdateSchema = {
+  type: "object",
+  description: "One absolute bilateral political-climate update for world.relations.",
+  properties: {
+    a: nonEmptyTextSchema("First polity, using its full canonical name."),
+    b: nonEmptyTextSchema("Second polity, using its full canonical name."),
+    score: { type: "integer", minimum: -100, maximum: 100 },
+    status: {
+      type: "string",
+      enum: ["friendly", "cordial", "neutral", "cautious", "strained", "hostile", "rival"],
+    },
+    eventIndexes: gmEventIndexesSchema,
+    summary: textSchema("Concise reason/current meaning of the relation state."),
+  },
+  required: ["a", "b", "score", "status", "eventIndexes", "summary"],
+  additionalProperties: false,
+};
+
+const gmAgreementUpdateSchema = {
+  type: "object",
+  description: "One formal agreement lifecycle operation for world.agreements.",
+  properties: {
+    id: nonEmptyTextSchema("Stable agreement id. Reuse an existing id for later lifecycle operations."),
+    op: {
+      type: "string",
+      enum: ["start", "update", "suspend", "resume", "end", "expire"],
+    },
+    type: {
+      type: "string",
+      enum: [
+        "alliance",
+        "mutual_defense",
+        "guarantee",
+        "non_aggression",
+        "friendship_consultation",
+        "trade_economic",
+        "military_cooperation",
+        "military_access",
+        "neutrality",
+        "peace_settlement",
+        "other",
+      ],
+    },
+    parties: stringArraySchema("Formal parties, using full canonical polity names."),
+    eventIndexes: gmEventIndexesSchema,
+    title: textSchema("Canonical agreement title; required when starting a new agreement."),
+    terms: textSchema("Compact durable terms or lifecycle note."),
+  },
+  required: ["id", "op", "type", "parties", "eventIndexes", "title", "terms"],
+  additionalProperties: false,
+};
+
+const gmCountryStatPatchSchema = {
+  type: "object",
+  description:
+    "One authoritative current-baseline Stats edit. This is for exact GM/admin correction, not ordinary simulated economic drift.",
+  properties: {
+    country: nonEmptyTextSchema("Existing target polity's full canonical name."),
+    patch: {
+      type: "object",
+      properties: {
+        capital: textSchema("Capital, when explicitly changed."),
+        continent: textSchema("Continent/broad region label, when explicitly changed."),
+        government: textSchema("Government system/ideology, when explicitly changed."),
+        leader: textSchema("Current leader, when explicitly changed."),
+        stability: { type: "number", minimum: 0, maximum: 100 },
+        population: {
+          type: "object",
+          properties: {
+            total: { type: "integer", minimum: 1 },
+          },
+          required: ["total"],
+          additionalProperties: false,
+        },
+        indices: {
+          type: "object",
+          properties: {
+            sovereignty: { type: "number", minimum: 0, maximum: 100 },
+            foodAutonomy: { type: "number", minimum: 0, maximum: 100 },
+            energyAutonomy: { type: "number", minimum: 0, maximum: 100 },
+            economicIndependence: { type: "number", minimum: 0, maximum: 100 },
+            internalSecurity: { type: "number", minimum: 0, maximum: 100 },
+            internationalReputation: { type: "number", minimum: 0, maximum: 100 },
+          },
+          additionalProperties: false,
+        },
+        customStats: {
+          type: "object",
+          description: "Scenario-defined full-sheet numeric Stats corrections. Live tool declaration supplies the exact allowed keys and ranges.",
+          maxProperties: 60,
+          additionalProperties: { type: "number" },
+        },
+        economy: {
+          type: "object",
+          properties: {
+            gdp: { type: "number", minimum: 1 },
+            gdpGrowth: { type: "number", minimum: -1000, maximum: 1000 },
+            currency: textSchema("Current currency."),
+            inflation: { type: "number", minimum: -1000, maximum: 1000 },
+            unemployment: { type: "number", minimum: 0, maximum: 100 },
+            publicDebt: { type: "number", minimum: 0, maximum: 1000 },
+            budgetBalance: { type: "number", minimum: -1000, maximum: 1000 },
+          },
+          additionalProperties: false,
+        },
+        gdpBreakdown: {
+          type: "object",
+          properties: {
+            agriculture: { type: "integer", minimum: 0, maximum: 100 },
+            industry: { type: "integer", minimum: 0, maximum: 100 },
+            services: { type: "integer", minimum: 0, maximum: 100 },
+          },
+          required: ["agriculture", "industry", "services"],
+          additionalProperties: false,
+        },
+      },
+      additionalProperties: false,
+    },
+    eventIndexes: gmEventIndexesSchema,
+    reason: textSchema("Why the authoritative baseline is being changed."),
+  },
+  required: ["country", "patch", "eventIndexes", "reason"],
+  additionalProperties: false,
+};
+
+// A GM-authored event carries the FULL impacts contract: unlike the jump, which
+// hands the Projects & Operations board to its own second call, the GM has no
+// second pass, so its events keep projectOps.
+const gameMasterEventSchema = {
+  ...eventSchema,
+  properties: {
+    ...eventSchema.properties,
+    quote: eventQuoteSchema,
+    impacts: impactsSchema,
+  },
+};
+
+const gmTerritorialScopeSchema = {
+  type: "object",
+  description: "Native exhaustive rendered-geography scope for a GM territorial instruction. Use this instead of sampling representative provinces.",
+  properties: {
+    kind: { type: "string", enum: ["legal-transfer", "control", "contest"] },
+    baseCountries: {
+      type: "array",
+      minItems: 1,
+      maxItems: 24,
+      items: nonEmptyTextSchema("Exact rendered base-geography country name, e.g. Estonia, Latvia, Lithuania."),
+    },
+    toCode: nonEmptyTextSchema("Recipient/controller/contender polity full name."),
+    eventIndex: { type: "integer", minimum: 0, maximum: 7 },
+    note: textSchema("Brief reason for the exhaustive scope."),
+  },
+  required: ["kind", "baseCountries", "toCode", "eventIndex", "note"],
+  additionalProperties: false,
+};
+
+// The GM transaction the app validates and previews. The AI plans structured
+// canonical operations; the payload is not itself permission to persist them —
+// only the administrator's Apply of the exact preview is.
+// One subordination change the GM decrees: one polity directing another's will
+// while it stays a separate country (docs/world-state.md, Puppet). The same ops
+// and rules as a skip's puppetUpdates lines, applied by the same director.
+//
+// Until this existed the GM transaction had no place for one, so a player asking
+// the GM to make a country their puppet got the story written — "Washington
+// Reverses Course and Aligns With London" — and an empty world.puppets: the
+// country panel said nothing, and nothing charged or ended it later.
+const gmPuppetUpdateSchema = {
+  type: "object",
+  description: "One subordination change: one polity directing another's will while it remains a separate country, holding its own territory and sovereignty.",
+  properties: {
+    op: {
+      type: "string",
+      enum: ["install", "reclassify", "loyalty", "reveal", "release", "annex", "revolt", "suppress"],
+      description: "install creates it; reclassify changes kind; loyalty moves the score; reveal makes a covert one open (permanently); release, annex and revolt end it; suppress puts down a rising.",
+    },
+    overlord: nonEmptyTextSchema("The directing polity, using its full canonical name."),
+    puppet: nonEmptyTextSchema("The directed polity, using its full canonical name."),
+    kind: {
+      type: "string",
+      enum: ["protectorate", "satellite", "client"],
+      description: "Which powers the overlord holds — protectorate: its foreign policy and defence; satellite: control of its government behind an independent front, which is what the player is shown as a \"puppet state\"; client: a government that depends on the overlord's backing but makes most of its own decisions. Used by install and reclassify.",
+    },
+    loyalty: { type: "integer", minimum: 0, maximum: 100, description: "How far the puppet accepts direction, 0-100. Used by install and loyalty." },
+    secrecy: {
+      type: "string",
+      enum: ["open", "covert"],
+      description: "open if the world knows of it, covert if only the two parties do. Used by install.",
+    },
+    eventIndexes: gmEventIndexesSchema,
+    note: textSchema("Why, in one line."),
+  },
+  required: ["op", "overlord", "puppet", "kind", "loyalty", "secrecy", "eventIndexes", "note"],
+  additionalProperties: false,
+};
+
+export const GAME_MASTER_SCHEMA = {
+  type: "object",
+  description:
+    "A previewable native GM transaction. The AI plans structured canonical operations; this payload is not itself permission to persist them.",
+  properties: {
+    mode: {
+      type: "string",
+      enum: ["direct", "exact-event", "world-intervention"],
+      description: "Concrete GM mode. When Auto is requested, choose one of these three; never return auto.",
+    },
+    modeReason: textSchema("Brief reason Auto chose this mode; explanation only, never mutation authority."),
+    summary: textSchema("Concise explanation of what this transaction would change if applied."),
+    events: {
+      type: "array",
+      description: "Canonical timeline events authored by this transaction. Direct corrections may legitimately contain none.",
+      maxItems: 8,
+      items: gameMasterEventSchema,
+    },
+    territorialScopes: {
+      type: "array",
+      description: "Exhaustive rendered base-geography scopes. Native code expands each scope into exact per-region operations before preview.",
+      maxItems: 12,
+      items: gmTerritorialScopeSchema,
+    },
+    countryStatPatches: {
+      type: "array",
+      description: "Authoritative whole-polity/current-baseline Stats corrections.",
+      maxItems: 12,
+      items: gmCountryStatPatchSchema,
+    },
+    storylineUpdates: {
+      type: "array",
+      description: "Persistent unresolved world-process updates using the canonical world.storylines owner.",
+      maxItems: 16,
+      items: gmStorylineUpdateSchema,
+    },
+    warUpdates: {
+      type: "array",
+      description: "Structured canonical belligerency changes. Never encode these as strings.",
+      maxItems: 12,
+      items: gmWarUpdateSchema,
+    },
+    relationUpdates: {
+      type: "array",
+      description: "Structured canonical bilateral political-climate changes.",
+      maxItems: 16,
+      items: gmRelationUpdateSchema,
+    },
+    agreementUpdates: {
+      type: "array",
+      description: "Structured formal agreement lifecycle changes.",
+      maxItems: 12,
+      items: gmAgreementUpdateSchema,
+    },
+    // Not in `required`: a preview saved before puppets had a place here must
+    // still validate. The transport decodes a missing list as [].
+    puppetUpdates: {
+      type: "array",
+      description: "Structured subordination changes: making a country a puppet (protectorate, satellite or client), changing one, or ending one.",
+      maxItems: 8,
+      items: gmPuppetUpdateSchema,
+    },
+    diplomaticOutreach: {
+      type: "array",
+      description: "Direct NPC-to-player chats not attached to one specific authored event.",
+      maxItems: 3,
+      items: createdChatSchema,
+    },
+    // What the administrator's request itself asks for, read by the model that
+    // reads the request, in whatever language it was written. The request
+    // checks (gameMasterRequestCompleteness.js, gameplay.js) trust these and
+    // fall back to their English patterns only when an answer lacks them. Not
+    // in `required`: a preview saved before they existed must still validate.
+    requestedSubordination: {
+      type: "boolean",
+      description: "True when the administrator's request asks for one country to become another's puppet, satellite, protectorate or client state; false otherwise, including a request to end or prevent one.",
+    },
+    requestedDate: {
+      type: "string",
+      description: "The one exact date the administrator's request names for the event, as YYYY-MM-DD (a negative year for BC); blank when it names none or several.",
+    },
+    requestedOngoingProcess: {
+      type: "boolean",
+      description: "True when the administrator's request describes an unresolved or changing multi-turn process (a crisis, uprising, standoff, escalation) rather than a finished change.",
+    },
+  },
+  required: [
+    "mode",
+    "summary",
+    "events",
+    "territorialScopes",
+    "countryStatPatches",
+    "storylineUpdates",
+    "warUpdates",
+    "relationUpdates",
+    "agreementUpdates",
+    "diplomaticOutreach",
+  ],
+  additionalProperties: false,
+};
+
+// Provider transport: Gemini rejects very large/deep function declaration
+// schemas with HTTP 400 "Request contains an invalid argument." Keep the GM
+// transaction fully structured inside the app, but send it through a
+// deliberately shallow tool contract. Each subsystem is JSON array text, decoded
+// immediately and then validated against GAME_MASTER_SCHEMA before any preview
+// is accepted.
+//
+// Being text, the events reach the model with none of their enums. A real-key
+// test (2026-10-28) had the GM start a war with a unit's posture "offensive",
+// which no posture is, and the preview was refused for it: the one enum a GM
+// event most often gets wrong is named on the field itself.
+const GM_EVENTS_POSTURE_NOTE = `A unit's posture (impacts.unitOps) is one of: ${unitSchema.properties.posture.enum.join(", ")}.`;
+export const GAME_MASTER_TRANSPORT_SCHEMA = {
+  type: "object",
+  description: "Compact provider transport for a previewable native GM transaction.",
+  properties: {
+    mode: {
+      type: "string",
+      enum: ["direct", "exact-event", "world-intervention"],
+    },
+    modeReason: textSchema("Why this concrete mode fits the GM request (one sentence); explanatory only."),
+    summary: textSchema("Concise explanation of what the transaction would change if applied."),
+    eventsJson: textSchema(`JSON array text for canonical event objects. ${GM_EVENTS_POSTURE_NOTE} Use [] when none.`),
+    territorialScopesJson: textSchema("JSON array text for exhaustive rendered base-geography territorial scopes. Use [] when none."),
+    countryStatPatchesJson: textSchema("JSON array text for authoritative country Stats patches. Use [] when none."),
+    storylineUpdatesJson: textSchema("JSON array text for persistent canonical world.storylines updates. Use [] when none."),
+    warUpdatesJson: textSchema("JSON array text for structured world.wars lifecycle operations. Use [] when none."),
+    relationUpdatesJson: textSchema("JSON array text for structured world.relations operations. Use [] when none."),
+    agreementUpdatesJson: textSchema("JSON array text for structured world.agreements lifecycle operations. Use [] when none."),
+    puppetUpdatesJson: textSchema("JSON array text for structured world.puppets subordination changes — making a country a puppet (protectorate, satellite or client), changing one, or ending one. Use [] when none."),
+    diplomaticOutreachJson: textSchema("JSON array text for direct NPC-to-player diplomatic outreach. Use [] when none."),
+    requestedSubordination: {
+      type: "boolean",
+      description: "True when the administrator's request asks for one country to become another's puppet, satellite, protectorate or client state; false otherwise, including a request to end or prevent one.",
+    },
+    requestedDate: textSchema("The one exact date the administrator's request names for the event, as YYYY-MM-DD (a negative year for BC). Empty string when it names none or several."),
+    requestedOngoingProcess: {
+      type: "boolean",
+      description: "True when the administrator's request describes an unresolved or changing multi-turn process (a crisis, uprising, standoff, escalation) rather than a finished change.",
+    },
+  },
+  required: [
+    "mode",
+    "summary",
+    "eventsJson",
+    "territorialScopesJson",
+    "countryStatPatchesJson",
+    "storylineUpdatesJson",
+    "warUpdatesJson",
+    "relationUpdatesJson",
+    "agreementUpdatesJson",
+    "puppetUpdatesJson",
+    "diplomaticOutreachJson",
+    "requestedSubordination",
+    "requestedDate",
+    "requestedOngoingProcess",
+  ],
+  additionalProperties: false,
+};
+
+const GAME_MASTER_TRANSPORT_FIELDS = Object.freeze([
+  ["eventsJson", "events"],
+  ["territorialScopesJson", "territorialScopes"],
+  ["countryStatPatchesJson", "countryStatPatches"],
+  ["storylineUpdatesJson", "storylineUpdates"],
+  ["warUpdatesJson", "warUpdates"],
+  ["relationUpdatesJson", "relationUpdates"],
+  ["agreementUpdatesJson", "agreementUpdates"],
+  // A missing field decodes to [] (parseGameMasterTransportArray), so an answer
+  // from before puppets had a place here still decodes as it did.
+  ["puppetUpdatesJson", "puppetUpdates"],
+  ["diplomaticOutreachJson", "diplomaticOutreach"],
+]);
+
+// Escaped text read as the JSON string it would be inside quotes, then parsed:
+// null when either step fails.
+const parseUnescapedOnce = (text) => {
+  let unescaped;
+  try {
+    unescaped = JSON.parse(`"${text}"`);
+  } catch {
+    // A raw line break or a lone backslash is not valid inside a JSON string;
+    // the escapes a model doubles are its quotes and backslashes.
+    unescaped = text.replace(/\\(["\\])/g, "$1");
+  }
+  try {
+    return JSON.parse(unescaped);
+  } catch {
+    return extractJsonArray(unescaped);
+  }
+};
+
+const parseGameMasterTransportArray = (value, field) => {
+  if (Array.isArray(value)) return value;
+  const text = String(value ?? "").trim();
+  if (!text) return [];
+  let parsed;
+  let strictError = null;
+  try {
+    parsed = JSON.parse(text);
+    // The array escaped once too often and written as a JSON string
+    // ("\"[{\\\"date\\\"…]\""): what the string holds is the array text.
+    if (typeof parsed === "string") parsed = JSON.parse(parsed);
+  } catch (error) {
+    strictError = error;
+    // The array escaped once too often without the quotes round it
+    // (`[{\"date\":…}]`): a real-key GM retry (2026-10-28) answered so and the
+    // transaction was lost. Unescaped once, never more, and only after the
+    // strict parse failed, so well-formed text is never touched.
+    parsed = text.includes('\\"') ? parseUnescapedOnce(text) : null;
+    // The same salvage the task runner gives a whole answer (jsonSalvage.js):
+    // a trailing remark after the array, a smart quote, a trailing comma or a
+    // second array must not cost the whole transaction.
+    if (parsed === null) parsed = extractJsonArray(text);
+    if (parsed === null) {
+      throw new Error(`$.${field} must contain valid JSON array text: ${strictError?.message || strictError}.`);
+    }
+  }
+  if (!Array.isArray(parsed)) {
+    throw new Error(`$.${field} must decode to a JSON array.`);
+  }
+  return parsed;
+};
+
+// The transport shows the GM no schema for a chat, so its countries arrive as
+// names or as {name} objects; the schema it is validated against takes names.
+// Nor for a unit's posture: a posture said in other words ("offensive") reads
+// as the one it means, as on a time skip (normalizeUnitOperationShape).
+const normalizeGameMasterChats = (payload) => {
+  if (!isPlainRecord(payload)) return payload;
+  const next = { ...payload };
+  if (Array.isArray(next.events)) {
+    next.events = next.events.map((event) => {
+      if (!isPlainRecord(event) || !isPlainRecord(event.impacts)) return event;
+      const impacts = { ...event.impacts };
+      if (Array.isArray(impacts.createdChats)) impacts.createdChats = normalizeChatList(impacts.createdChats);
+      if (Array.isArray(impacts.unitOps)) impacts.unitOps = impacts.unitOps.map(normalizeUnitOperationShape);
+      return { ...event, impacts };
+    });
+  }
+  if (Array.isArray(next.diplomaticOutreach)) next.diplomaticOutreach = normalizeChatList(next.diplomaticOutreach);
+  return next;
+};
+
+export const decodeGameMasterTransportPayload = (value) => {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return { payload: value, error: "" };
+  }
+
+  const isTransport = GAME_MASTER_TRANSPORT_FIELDS.some(([field]) => Object.prototype.hasOwnProperty.call(value, field));
+  if (!isTransport) {
+    // Raw/local providers may already return the internal structured transaction.
+    return { payload: normalizeGameMasterChats(value), error: "" };
+  }
+
+  try {
+    const payload = {
+      mode: String(value.mode ?? "").trim(),
+      summary: String(value.summary ?? "").trim(),
+      ...(typeof value.modeReason === "string" ? { modeReason: value.modeReason.trim() } : {}),
+    };
+    for (const [field, key] of GAME_MASTER_TRANSPORT_FIELDS) {
+      payload[key] = parseGameMasterTransportArray(value[field], field);
+    }
+    // Carried only when the answer has them, so an older answer decodes as it did.
+    if (typeof value.requestedSubordination === "boolean") payload.requestedSubordination = value.requestedSubordination;
+    if (typeof value.requestedDate === "string") payload.requestedDate = value.requestedDate.trim();
+    if (typeof value.requestedOngoingProcess === "boolean") payload.requestedOngoingProcess = value.requestedOngoingProcess;
+    return { payload: normalizeGameMasterChats(payload), error: "" };
+  } catch (error) {
+    return { payload: null, error: String(error?.message || error || "Invalid GM transport payload.") };
+  }
+};
+
+// The curator's answer: one conservative judgment per candidate event plus a
+// reading of recent history. Native gates in nativeTimelineCurator.js decide
+// what the judgments may actually remove.
+const curatorJudgmentSchema = {
+  type: "object",
+  description: "One conservative judgment of a newly generated timeline event.",
+  properties: {
+    index: {
+      type: "integer",
+      description: "Zero-based index of the candidate event.",
+      minimum: 0,
+    },
+
+    verdict: {
+      type: "string",
+      description: "Semantic classification of the candidate.",
+      enum: ["KEEP", "REDUNDANT", "UNSUPPORTED_REVERSAL"],
+    },
+
+    confidence: {
+      type: "number",
+      description: "Confidence in the judgment from 0 to 1.",
+      minimum: 0,
+      maximum: 1,
+    },
+
+    materialStateChange: textSchema(
+      "Short description of the concrete state or fact established by the event.",
+    ),
+
+    matchedPriorIndexes: {
+      type: "array",
+      description: "Indexes of specific prior canonical events supporting the judgment.",
+      items: {
+        type: "integer",
+        minimum: 0,
+      },
+    },
+
+    materiallyNewDimensions: stringArraySchema(
+      "Materially new dimensions introduced by this event.",
+    ),
+
+    recurrenceMatters: {
+      type: "boolean",
+      description: "Whether repetition itself creates meaningful pressure or consequence.",
+    },
+
+    newTriggerAfterPriorPosture: textSchema(
+      "New trigger explaining an apparent reversal, or 'none'.",
+    ),
+
+    worthwhile: {
+      type: "boolean",
+      description: "Whether this event deserves space in the persistent timeline.",
+    },
+
+    substantive: {
+      type: "boolean",
+      description: "Whether the event establishes a concrete fact or result.",
+    },
+
+    personalityTexture: {
+      type: "boolean",
+      description: "Whether the event adds useful human, social, or cultural texture.",
+    },
+
+    storyline: textSchema(
+      "Short stable label for the broad recurring storyline.",
+    ),
+
+    qualitativeAdvance: {
+      type: "boolean",
+      description: "Whether the storyline changes in kind rather than merely degree or paperwork.",
+    },
+
+    incrementalProcess: {
+      type: "boolean",
+      description: "Whether this is mainly another routine step inside an established process.",
+    },
+
+    processFramePresent: {
+      type: "boolean",
+      description: "Whether the event is principally framed as a meeting, review, inspection, consultation, or similar process.",
+    },
+
+    observableOutcomeEvidence: textSchema(
+      "Exact short clause from the candidate proving a completed observable outcome, or empty.",
+    ),
+
+    pureProcessFiller: {
+      type: "boolean",
+      description: "Whether the event is process without a completed observable outcome.",
+    },
+
+    reason: textSchema(
+      "Short explanation of the judgment.",
+    ),
+  },
+
+  required: [
+    "index",
+    "verdict",
+    "confidence",
+    "materialStateChange",
+    "matchedPriorIndexes",
+    "materiallyNewDimensions",
+    "recurrenceMatters",
+    "newTriggerAfterPriorPosture",
+    "worthwhile",
+    "substantive",
+    "personalityTexture",
+    "storyline",
+    "qualitativeAdvance",
+    "incrementalProcess",
+    "processFramePresent",
+    "observableOutcomeEvidence",
+    "pureProcessFiller",
+    "reason",
+  ],
+
+  additionalProperties: false,
+};
+
+const curatorSaturationSchema = {
+  type: "object",
+  description: "Recent saturation state for one broad storyline.",
+  properties: {
+    storyline: nonEmptyTextSchema(
+      "Stable storyline label.",
+    ),
+
+    count: {
+      type: "integer",
+      minimum: 0,
+      description: "Number of relevant recent canonical events.",
+    },
+
+    priorIndexes: {
+      type: "array",
+      items: {
+        type: "integer",
+        minimum: 0,
+      },
+    },
+
+    saturation: {
+      type: "string",
+      enum: ["low", "busy", "saturated"],
+    },
+
+    description: textSchema(
+      "Short explanation of the saturation assessment.",
+    ),
+  },
+
+  required: [
+    "storyline",
+    "count",
+    "priorIndexes",
+    "saturation",
+    "description",
+  ],
+
+  additionalProperties: false,
+};
+
+export const TIMELINE_CURATOR_SCHEMA = {
+  type: "object",
+  description:
+    "Conservative semantic analysis of newly generated timeline events.",
+
+  properties: {
+    judgments: {
+      type: "array",
+      description: "One judgment for every supplied candidate event.",
+      items: curatorJudgmentSchema,
+    },
+
+    recentHistoryMechanical: {
+      type: "boolean",
+      description: "Whether recent history is dominated by mechanical or administrative progression.",
+    },
+
+    storylineSaturation: {
+      type: "array",
+      description: "Broad recurring storylines detected in recent canonical history.",
+      items: curatorSaturationSchema,
+    },
+
+    underrepresentedDomains: stringArraySchema(
+      "Broad historical domains currently underrepresented in recent events.",
+    ),
+  },
+
+  required: [
+    "judgments",
+    "recentHistoryMechanical",
+    "storylineSaturation",
+    "underrepresentedDomains",
+  ],
+
+  additionalProperties: false,
+};
+
+// The unit director's answer: unit operations to attach to the military events
+// the jump already wrote, keyed by the supplied event index. Native code
+// sanitizes every op before it reaches an event.
+// The unit director alone can mark a spawn as a story ship: the jump never
+// needs it, and the jump's contract is kept small on purpose
+// (projectOpSchema.test.js).
+const directorUnitOpSchema = {
+  ...unitOpSchema,
+  anyOf: unitOpSchema.anyOf.map((branch) => (branch.properties?.op?.enum?.[0] === "spawn"
+    ? {
+      ...branch,
+      properties: {
+        ...branch.properties,
+        unit: {
+          ...unitSchema,
+          properties: {
+            ...unitSchema.properties,
+            storyVessel: {
+              type: "boolean",
+              description: "Only for a ship that is NOT a warship but carries something the player's story turns on (a cargo, a passenger, a prize), on a candidate marked storyShip. The engine keeps it unlisted and takes it off the map after ten rounds if no arrival removes it first.",
+            },
+          },
+        },
+      },
+    }
+    : branch)),
+};
+
+export const UNIT_DIRECTOR_SCHEMA = {
+  type: "object",
+  description:
+    "A conservative post-simulation military orchestration pass. It reuses persistent units and moves, "
+    + "reinforces or removes them only where the supplied events require it.",
+  properties: {
+    eventOrders: {
+      type: "array",
+      description: "Unit operations to attach to military events, keyed by the supplied eventIndex.",
+      items: {
+        type: "object",
+        properties: {
+          eventIndex: { type: "integer", minimum: 0 },
+          unitOps: {
+            type: "array",
+            items: directorUnitOpSchema,
+          },
+          reason: textSchema("Short reason these operations are needed for map/state continuity."),
+        },
+        required: ["eventIndex", "unitOps"],
+        additionalProperties: false,
+      },
+    },
+    summary: textSchema("Short summary of how the existing order of battle was advanced this turn."),
+  },
+  required: ["eventOrders", "summary"],
+  additionalProperties: false,
+};
+
+// The structure director's answer: new structures the supplied events built,
+// keyed by event index (nativeStructureDirector.js). Builds only, and native
+// code decides which of them reach the map.
+export const STRUCTURE_DIRECTOR_SCHEMA = {
+  type: "object",
+  description:
+    "A conservative post-simulation pass that puts on the map the physical structures the supplied events "
+    + "built, opened or completed.",
+  properties: {
+    eventOrders: {
+      type: "array",
+      description: "New structures, keyed by the supplied eventIndex of the event that built them.",
+      items: {
+        type: "object",
+        properties: {
+          eventIndex: { type: "integer", minimum: 0 },
+          structures: {
+            type: "array",
+            items: {
+              type: "object",
+              properties: {
+                name: nonEmptyTextSchema("Its specific name."),
+                kind: nonEmptyTextSchema("What it is, as a short lowercase noun phrase: data centre, ground station, shipyard."),
+                ownerCode: nonEmptyTextSchema("The owning polity's FULL name, never a code."),
+                status: {
+                  type: "string",
+                  enum: ["planned", "under_construction", "active"],
+                  description: "planned when only announced, under_construction when work has begun, active when working.",
+                },
+                at: atSchema,
+                lng: { type: "number", description: "Only with no `at`.", minimum: -180, maximum: 180 },
+                lat: { type: "number", description: "Only with no `at`.", minimum: -90, maximum: 90 },
+                note: textSchema("One line on what it is for, shown when inspected."),
+                projectId: textSchema("The id of the board project it belongs to, copied exactly. Omit when it belongs to none."),
+              },
+              required: ["name", "kind", "ownerCode", "status"],
+              additionalProperties: false,
+            },
+          },
+        },
+        required: ["eventIndex", "structures"],
+        additionalProperties: false,
+      },
+    },
+    summary: textSchema("Short summary of what was put on the map this turn."),
+  },
+  required: ["eventOrders", "summary"],
+  additionalProperties: false,
+};
+
+// The Projects & Operations board, moved OUT of the jump and into its own call.
+//
+// Why: projectOps was the single largest thing in the jump contract by a wide
+// margin, and the board dominated what the model spent its attention on. A field
+// run caught a model narrating its plan for three minutes — enumerating stalled
+// programmes one by one — and never reaching the events it was actually asked
+// for. The board is bookkeeping: it follows from the events rather than
+// competing with them for the same budget.
+//
+// So the jump writes the story, and this call reads that story and moves the
+// board to match. It sees the finished events and the board, and nothing else —
+// no world summary, no city coordinates, no unit list, no chat history.
+export const PROJECTS_SCHEMA = {
+  type: "object",
+  description:
+    "Changes to the Projects & Operations board that follow from the events just simulated.",
+  properties: {
+    projectOps: {
+      type: "array",
+      description:
+        "One entry per change. Return an empty array when nothing on the board moved this "
+        + "period — that is a normal and correct answer, and inventing progress is worse "
+        + "than reporting none.",
+      items: {
+        ...projectOpSchema,
+        properties: {
+          ...projectOpSchema.properties,
+          // Which event caused this. The ops are attached back onto that event
+          // before the world is written, so the board change is recorded as part
+          // of the event that caused it — which is what lets the staged reveal
+          // show them together and what keeps a rollback consistent.
+          eventIndex: {
+            type: "integer",
+            description:
+              "Zero-based index of the event in the list above that causes this change. "
+              + "Use the event that actually moved the effort; omit only when no single "
+              + "event is responsible.",
+            minimum: 0,
+          },
+        },
+      },
+    },
+  },
+  required: ["projectOps"],
+  additionalProperties: false,
+};
+
+const percentageSchema = (description) => ({
+  type: "integer",
+  description,
+  minimum: 0,
+  maximum: 100,
+});
+
+const statNumberSchema = (description, { minimum, maximum } = {}) => ({
+  type: "number",
+  description,
+  ...(Number.isFinite(minimum) ? { minimum } : {}),
+  ...(Number.isFinite(maximum) ? { maximum } : {}),
+});
+
+export const COUNTRY_STAT_GENERATION_SCHEMA = {
+  type: "object",
+  description:
+    "Compact generation transport for a persistent national statistics sheet. Native code expands a bounded regional macro estimate into the exact live-map territorial ledger and deterministically derives population/GDP aggregates before canonical validation.",
+  properties: {
+    capital: nonEmptyTextSchema("Capital or primary seat of government."),
+    continent: nonEmptyTextSchema("Continent or broad geographic region."),
+    government: nonEmptyTextSchema("Government system and ideology."),
+    leader: nonEmptyTextSchema("Head of state or government."),
+    stability: percentageSchema("National stability from 0 to 100."),
+    indices: {
+      type: "object",
+      description: "Complete strategic index sheet. A scenario may replace the stock keys with its own live Stats definition; values remain integers from 0 to 100.",
+      properties: {
+        sovereignty: percentageSchema("Practical political sovereignty."),
+        foodAutonomy: percentageSchema("Domestic food autonomy."),
+        energyAutonomy: percentageSchema("Domestic energy autonomy."),
+        economicIndependence: percentageSchema("Economic independence."),
+        internalSecurity: percentageSchema("Internal security."),
+        internationalReputation: percentageSchema("International reputation / standing (0-100)."),
+      },
+      minProperties: 1,
+      maxProperties: 12,
+      additionalProperties: percentageSchema("A scenario-defined strategic index value (0-100)."),
+    },
+    populationCalibration: {
+      type: "object",
+      description:
+        "Scenario-causality provenance for a native regional bootstrap/reconstruction. Return this ONLY when the live Stats prompt says CAUSAL CALIBRATION REQUIRED. It identifies the history authority frontier but does not impose a whole-polity numeric target.",
+      properties: {
+        mode: {
+          type: "string",
+          enum: ["historical_start", "counterfactual_start", "campaign_reconstruction"],
+          description:
+            "historical_start only when scenario history is still materially shared through the start date; counterfactual_start when pre-start canon diverged; campaign_reconstruction for a later hard audit reconstructed from campaign canon.",
+        },
+        historyAuthorityCutoff: nonEmptyTextSchema(
+          "Latest date/era through which real-world history is still causally shared enough to use as demographic evidence. After this frontier, scenario/campaign canon wins.",
+        ),
+        basis: {
+          type: "string",
+          minLength: 1,
+          maxLength: 500,
+          description:
+            "One concise evidence summary for the regional calibration: identify the shared historical/regional baseline and relevant post-cutoff scenario canon. Do not provide hidden reasoning; state only the usable basis.",
+        },
+      },
+      required: ["mode", "historyAuthorityCutoff", "basis"],
+      additionalProperties: false,
+    },
+    economicCalibration: {
+      type: "object",
+      description:
+        "Audit provenance for a fresh/hard-audit NOMINAL economic baseline. Return this ONLY when the live Stats prompt says ECONOMIC CALIBRATION REQUIRED. This explicitly forbids PPP/international-dollar substitution in the canonical GDP ledger.",
+      properties: {
+        mode: {
+          type: "string",
+          enum: ["historical_start", "counterfactual_start", "campaign_reconstruction"],
+          description:
+            "Use the same scenario-causality mode as the population baseline when both are present.",
+        },
+        historyAuthorityCutoff: nonEmptyTextSchema(
+          "Latest date/era through which real-world economic history is causally shared enough to anchor nominal output. Later real-world outcomes are forbidden after divergence.",
+        ),
+        basis: {
+          type: "string",
+          minLength: 1,
+          maxLength: 500,
+          description:
+            "Concise audit basis naming the nominal GDP/GDP-per-capita scale and scenario evidence used. Do not provide hidden reasoning.",
+        },
+        anchorYear: {
+          type: "integer",
+          minimum: 1,
+          maximum: 9999,
+          description: "Year of the contemporaneous nominal GDP anchor; it must not lie beyond the shared-history frontier.",
+        },
+        anchorCurrency: {
+          type: "string",
+          enum: ["USD", "EUR"],
+          description:
+            "Currency unit of the contemporaneous nominal anchor. Use current USD or current EUR only; do not use PPP/international dollars or local-currency amounts here.",
+        },
+        nominalGdpBillions: statNumberSchema(
+          "Whole-polity NOMINAL GDP at anchorYear in billions of anchorCurrency, for the same territorial scope as nominalGdpPerCapita. Never use PPP GDP.",
+          { minimum: 0.000001 },
+        ),
+        nominalGdpPerCapita: statNumberSchema(
+          "Contemporaneous NOMINAL GDP per capita at anchorYear in anchorCurrency. Never use PPP/international-dollar GDP per capita.",
+          { minimum: 1 },
+        ),
+        rebasedGdpPerCapita2026Eur: statNumberSchema(
+          "The same nominal GDP-per-capita anchor expressed in constant 2026 EUR using monetary inflation/FX rebasing only. This is NOT PPP, purchasing power, or a productivity/living-standard adjustment.",
+          { minimum: 1 },
+        ),
+        divergenceEventIds: {
+          type: "array",
+          maxItems: 12,
+          description:
+            "Canonical IDs from the bounded fresh economic evidence that causally justify a large current departure from the rebased nominal anchor. Empty when no supplied event supports such a departure.",
+          items: nonEmptyTextSchema("Canonical economic event id supplied by the live Stats prompt."),
+        },
+      },
+      required: [
+        "mode",
+        "historyAuthorityCutoff",
+        "basis",
+        "anchorYear",
+        "anchorCurrency",
+        "nominalGdpBillions",
+        "nominalGdpPerCapita",
+        "rebasedGdpPerCapita2026Eur",
+        "divergenceEventIds",
+      ],
+      additionalProperties: false,
+    },
+    territorialMacroComponentsText: {
+      type: "string",
+      minLength: 1,
+      description:
+        "Bounded regional territorial estimate. With a native macro plan, return exactly one row per [M#] macro bucket as index~group~population~gdpPerCapita. Native code expands each macro row back across every exact live-map component. For an explicitly NON-TERRITORIAL basis, compatibility rows may use group~geography~population~gdpPerCapita when campaign canon supports a real distributed people/organization/economy; return the literal NONE when no defensible quantitative scope exists. group is core, integrated, or overseas/dependent; population is an integer; gdpPerCapita is a positive NOMINAL output-per-capita number in constant 2026-EUR accounting terms for inhabited buckets; a genuinely uninhabited bucket may use population=0 and gdpPerCapita=0. Never use PPP/international dollars.",
+    },
+    territorialComponentSplitText: {
+      type: "string",
+      description:
+        "Only when the prompt requires a PER-COMPONENT SPLIT: one row per listed component as componentId~sharePercent~group~gdpPerCapita, where sharePercent is the component's share of its own macro bucket's population (each bucket's rows sum to 100), and group/gdpPerCapita are that component's own. Omit it otherwise.",
+    },
+    economy: {
+      type: "object",
+      properties: {
+        gdpGrowth: statNumberSchema("Annual real GDP growth estimate in percent.", { minimum: -100, maximum: 100 }),
+        currency: nonEmptyTextSchema("Current domestic currency or dominant medium of exchange."),
+        inflation: statNumberSchema("Annual inflation estimate in percent; negative is deflation.", { minimum: -100, maximum: 1000 }),
+        unemployment: statNumberSchema("Unemployment estimate in percent.", { minimum: 0, maximum: 100 }),
+        publicDebt: statNumberSchema("Public debt as percent of GDP.", { minimum: 0, maximum: 1000 }),
+        budgetBalance: statNumberSchema("Budget balance as percent of GDP; negative is deficit, positive is surplus.", { minimum: -1000, maximum: 1000 }),
+      },
+      required: ["gdpGrowth", "currency", "inflation", "unemployment", "publicDebt", "budgetBalance"],
+      additionalProperties: false,
+    },
+    gdpBreakdown: {
+      type: "object",
+      properties: {
+        agriculture: percentageSchema("Agriculture share of GDP."),
+        industry: percentageSchema("Industry share of GDP."),
+        services: percentageSchema("Services share of GDP."),
+      },
+      required: ["agriculture", "industry", "services"],
+      additionalProperties: false,
+    },
+  },
+  required: [
+    "capital",
+    "continent",
+    "government",
+    "leader",
+    "stability",
+    "indices",
+    "territorialMacroComponentsText",
+    "economy",
+    "gdpBreakdown",
+  ],
+  additionalProperties: false,
+};
+
+export const COUNTRY_STAT_SHEET_SCHEMA = {
+  type: "object",
+  description:
+    "A complete persistent national statistics sheet. Territorial components are the arithmetic authority for population and GDP; derived aggregate fields may be omitted because native JavaScript recomputes them before validation/persistence.",
+  properties: {
+    statsSchemaVersion: {
+      type: "integer",
+      minimum: 1,
+      description: "Native country-stat schema version. Current version is 1; the runtime fills this when omitted.",
+    },
+    continuity: {
+      type: "object",
+      description: "Native-only continuity/accounting metadata. The country-stat generation tool does not author this; runtime may attach it after validation.",
+      properties: {
+        assessedDate: nonEmptyTextSchema("Simulation date of the last full country-stat reassessment."),
+        assessedRound: { type: "integer", minimum: 0 },
+        stateFingerprint: nonEmptyTextSchema("Native fingerprint of the assessed simulation/economic state."),
+        territorialFingerprint: nonEmptyTextSchema("Native fingerprint of the assessed legal territorial basis."),
+        populationCalibrationVersion: {
+          type: "integer",
+          minimum: 1,
+          description: "Native population-calibration generation version. Presence means the component ledger has passed the bounded regional causal-calibration path.",
+        },
+        accountedEventIds: {
+          type: "array",
+          maxItems: 64,
+          items: nonEmptyTextSchema("Canonical economic event id already incorporated into this stat baseline."),
+        },
+        semanticSplitComponents: {
+          type: "array",
+          maxItems: 64,
+          description: "Components whose share of their macro bucket was set by a per-component split rather than native weights.",
+          items: {
+            type: "object",
+            properties: {
+              geography: nonEmptyTextSchema("Component geography."),
+              regions: { type: "integer", minimum: 0, description: "Map regions the component held when it was split." },
+            },
+            required: ["geography", "regions"],
+            additionalProperties: false,
+          },
+        },
+      },
+      additionalProperties: false,
+    },
+    capital: nonEmptyTextSchema("Capital or primary seat of government."),
+    continent: nonEmptyTextSchema("Continent or broad geographic region."),
+    government: nonEmptyTextSchema("Government system and ideology."),
+    leader: nonEmptyTextSchema("Head of state or government."),
+    stability: percentageSchema("National stability from 0 to 100."),
+    indices: {
+      type: "object",
+      description: "Persistent strategic indices. Scenario-defined keys are validated against the live Stats definition before this sheet is accepted.",
+      properties: {
+        sovereignty: percentageSchema("Practical political sovereignty."),
+        foodAutonomy: percentageSchema("Domestic food autonomy."),
+        energyAutonomy: percentageSchema("Domestic energy autonomy."),
+        economicIndependence: percentageSchema("Economic independence."),
+        internalSecurity: percentageSchema("Internal security."),
+        internationalReputation: percentageSchema("International reputation / standing (0-100)."),
+      },
+      minProperties: 1,
+      maxProperties: 12,
+      additionalProperties: percentageSchema("A scenario-defined strategic index value (0-100)."),
+    },
+    territorialScope: {
+      type: "string",
+      enum: ["mapped", "nonterritorial"],
+      description:
+        "Native accounting scope. mapped means territorialComponents must contain the authoritative live-map ledger. nonterritorial means this valid polity has no mapped national territorial basis; compatibility components may still represent a campaign-supported distributed people/organization/economy, or the array may be empty when no defensible quantitative scope exists.",
+    },
+    population: {
+      type: "object",
+      description: "Derived population aggregates. The runtime recomputes these from territorialComponents when a quantitative component ledger exists.",
+      properties: {
+        total: { type: "integer", minimum: 0 },
+        coreIntegrated: { type: "integer", minimum: 0 },
+        otherTerritories: { type: "integer", minimum: 0 },
+      },
+      additionalProperties: false,
+    },
+    territorialComponents: {
+      type: "array",
+      minItems: 0,
+      description:
+        "For mapped scope, one demographic/economic component for every authoritative territorial geography in the live-map basis. There is deliberately no fixed component cap: map granularity must never delete population/GDP. For explicit nonterritorial scope, this may contain campaign-supported distributed/non-map quantitative components or be empty when no defensible population/GDP basis exists.",
+      items: {
+        type: "object",
+        properties: {
+          geography: nonEmptyTextSchema("Human-readable controlled/legal geography matching the supplied territorial basis."),
+          group: {
+            type: "string",
+            enum: ["core", "integrated", "overseas/dependent"],
+            description: "Economic aggregation/display group only; not a sovereignty or constitutional judgment.",
+          },
+          population: { type: "integer", minimum: 0, description: "Current inhabitants in THIS geography only." },
+          gdpPerCapita: statNumberSchema(
+            "THIS component's NOMINAL GDP per capita expressed in constant 2026-EUR accounting terms. This is not PPP/international-dollar purchasing power and does not import 2026 technology/productivity.",
+            { minimum: 1 },
+          ),
+        },
+        required: ["geography", "group", "population", "gdpPerCapita"],
+        additionalProperties: false,
+      },
+    },
+    economy: {
+      type: "object",
+      properties: {
+        gdp: statNumberSchema("Derived whole-polity NOMINAL GDP in constant 2026-EUR accounting terms.", { minimum: 1 }),
+        gdpGrowth: statNumberSchema("Annual real GDP growth estimate in percent.", { minimum: -100, maximum: 100 }),
+        gdpPerCapita: statNumberSchema("Derived whole-polity NOMINAL GDP per capita in constant 2026-EUR accounting terms.", { minimum: 1 }),
+        coreGdpPerCapita: statNumberSchema("Derived core/integrated NOMINAL GDP per capita in constant 2026-EUR accounting terms.", { minimum: 1 }),
+        otherGdpPerCapita: statNumberSchema("Derived overseas/dependent NOMINAL GDP per capita in constant 2026-EUR accounting terms.", { minimum: 1 }),
+        currency: nonEmptyTextSchema("Current domestic currency or dominant medium of exchange."),
+        inflation: statNumberSchema("Annual inflation estimate in percent; negative is deflation.", { minimum: -1000, maximum: 1000 }),
+        unemployment: statNumberSchema("Unemployment estimate in percent.", { minimum: 0, maximum: 100 }),
+        publicDebt: statNumberSchema("Public debt as percent of GDP.", { minimum: 0, maximum: 1000 }),
+        budgetBalance: statNumberSchema("Budget balance as percent of GDP; negative is deficit, positive is surplus.", { minimum: -1000, maximum: 1000 }),
+      },
+      required: ["gdpGrowth", "currency", "inflation", "unemployment", "publicDebt", "budgetBalance"],
+      additionalProperties: false,
+    },
+    gdpBreakdown: {
+      type: "object",
+      properties: {
+        agriculture: percentageSchema("Agriculture share of GDP."),
+        industry: percentageSchema("Industry share of GDP."),
+        services: percentageSchema("Services share of GDP."),
+      },
+      required: ["agriculture", "industry", "services"],
+      additionalProperties: false,
+    },
+  },
+  required: [
+    "capital",
+    "continent",
+    "government",
+    "leader",
+    "stability",
+    "indices",
+    "territorialComponents",
+    "economy",
+    "gdpBreakdown",
+  ],
+  additionalProperties: false,
+};
+
+// Optional prose-only political assessment derived from spy collection.
+// Native code owns access/confidence; the model may not expose raw hidden PWv2 values.
+const spyPoliticalAssessmentSchema = {
+  type: "object",
+  description: "A narrative intelligence assessment of hidden political decision drivers inside the target. Never output raw simulation trait numbers, internal field names, or exact hidden scores.",
+  properties: {
+    summary: nonEmptyTextSchema("One concise overall assessment of the target leadership's current political decision posture."),
+    findings: {
+      type: "array",
+      minItems: 1,
+      maxItems: 6,
+      items: {
+        type: "object",
+        properties: {
+          topic: nonEmptyTextSchema("Short player-readable topic, e.g. Leadership risk appetite, Elite pressure, Alliance perception."),
+          assessment: nonEmptyTextSchema("Narrative assessment only. No raw hidden numeric values or simulation field names."),
+        },
+        required: ["topic", "assessment"],
+        additionalProperties: false,
+      },
+    },
+  },
+  required: ["summary", "findings"],
+  additionalProperties: false,
+};
+
+// What a deployed spy reports: the target's diplomatic traffic with THIRD parties.
+// Redaction happens on the player's side, by their intelligence stat — the model
+// writes the whole exchange, the game decides how much of it the player can read.
+const SPY_INTERCEPT_SCHEMA = {
+  type: "object",
+  description: "Intercepted diplomatic exchanges between the target polity and other polities.",
+  properties: {
+    exchanges: {
+      type: "array",
+      minItems: 1,
+      maxItems: 4,
+      items: {
+        type: "object",
+        properties: {
+          counterpart: nonEmptyTextSchema("The OTHER polity in this exchange. Never the target itself, never the player's polity."),
+          date: nonEmptyTextSchema("When the exchange took place, YYYY-MM-DD, within the last period."),
+          subject: nonEmptyTextSchema("What the exchange is about, in a few words."),
+          messages: {
+            type: "array",
+            minItems: 2,
+            maxItems: 6,
+            items: {
+              type: "object",
+              properties: {
+                speaker: nonEmptyTextSchema("The polity speaking — the target or the counterpart."),
+                text: nonEmptyTextSchema("What was said, in that leader's voice: intentions and terms, not public statements."),
+              },
+              required: ["speaker", "text"],
+              additionalProperties: false,
+            },
+          },
+        },
+        required: ["counterpart", "date", "subject", "messages"],
+        additionalProperties: false,
+      },
+    },
+    politicalAssessment: spyPoliticalAssessmentSchema,
+  },
+  required: ["exchanges"],
+  additionalProperties: false,
+};
+
+// A first reading of one polity's intelligence service, asked the moment that
+// service matters (gameplay.js assessIntelligenceService). It replaces
+// spycraft.js DEFAULT_INTELLIGENCE for that polity, once; the turn moves the
+// number after that through polityChanges.intelligence.
+const INTELLIGENCE_ASSESSMENT_SCHEMA = {
+  type: "object",
+  description: "An assessment of one polity's intelligence service as it stands on the current date.",
+  properties: {
+    intelligence: {
+      type: "number",
+      description:
+        "Intelligence service capability 0-100 for this polity right now. 0-34 weak: no real foreign "
+        + "service, porous, easily read. 35-54 ordinary: a working service of no particular note. "
+        + "55-74 capable: a professional service with real reach abroad and sound counter-intelligence. "
+        + "75-100 formidable: a first-rank service with global reach, deep penetration of its rivals and "
+        + "secrets that are very hard to read. Judge from the era, the state's size and wealth, its regime, "
+        + "its tradition of espionage and the events so far: a great power of the period is rarely below "
+        + "55, a small or newly founded state rarely above 50.",
+    },
+    service: textSchema("The service's actual name where one is known or plausible for this era and regime (KGB, MI6, Okhrana, Abwehr), else blank."),
+    rationale: nonEmptyTextSchema("One or two sentences on what the rating rests on."),
+  },
+  required: ["intelligence", "rationale"],
+  additionalProperties: false,
+};
+
+// A polity's government and its parties (or factions) for the Stats pane's
+// Politics tab; normalized and stored by runtime/politics.js.
+const POLITICAL_LANDSCAPE_SCHEMA = {
+  type: "object",
+  description: "The government of one polity and its main political parties, or its factions where it has no parties, as they stand on the current date.",
+  properties: {
+    government: nonEmptyTextSchema("Form of government, e.g. Constitutional monarchy, One-party state, Military junta."),
+    headOfState: nonEmptyTextSchema("Head of state's name and title."),
+    headOfGovernment: textSchema("Head of government's name and title, blank where the head of state also governs."),
+    legislature: textSchema("The legislature's name, blank where there is none."),
+    legislatureSeats: { type: "integer", minimum: 0, description: "Total seats in the (lower) house; 0 where there is no legislature." },
+    nextElection: textSchema("Date or year of the next national election, or why there is none (\"Suspended\", \"No elections\")."),
+    kind: { type: "string", enum: ["parties", "factions"], description: "factions where the polity has no political parties (court, army, clergy, guilds...)." },
+    parties: {
+      type: "array",
+      minItems: 1,
+      maxItems: 12,
+      items: {
+        type: "object",
+        properties: {
+          nameEn: nonEmptyTextSchema("Name in English."),
+          nameNative: nonEmptyTextSchema("Name in the polity's own language; the English name again only where that is the language."),
+          abbrEn: textSchema("English abbreviation, blank where none is used."),
+          abbrNative: textSchema("Native abbreviation, blank where none is used."),
+          ideology: { type: "string", enum: IDEOLOGIES.map((ideology) => ideology.name), description: "One of the ten ideologies." },
+          subideology: nonEmptyTextSchema("A subideology listed under that ideology."),
+          leader: nonEmptyTextSchema("Current leader's name."),
+          colour: textSchema("The party's colour as #RRGGBB, blank to use its ideology's."),
+          role: { type: "string", enum: PARTY_ROLES, description: "Its place in the system now." },
+          seats: { type: "integer", minimum: 0, description: "Seats held in the legislature; 0 where there is none or it holds none." },
+          support: { type: "integer", minimum: 0, maximum: 100, description: "Estimated popular support or, for a faction, influence, in percent." },
+          founded: textSchema("Year founded, blank if unknown."),
+          description: textSchema("One short line: who it speaks for and where it is strong."),
+        },
+        required: ["nameEn", "nameNative", "ideology", "subideology", "leader", "role", "support"],
+        additionalProperties: false,
+      },
+    },
+  },
+  required: ["government", "headOfState", "kind", "parties"],
+  additionalProperties: false,
+};
+
+// How far the player's standing goal has come, for the Actions panel;
+// normalized and stored by runtime/playerGoal.js.
+const GOAL_PROGRESS_SCHEMA = {
+  type: "object",
+  description: "An honest reading of how far the player's government has come toward its standing goal, on the current date.",
+  properties: {
+    progress: { type: "integer", minimum: 0, maximum: 100, description: "0 = nothing done, 100 = the goal is achieved. Judge what is true in the world, not what was ordered." },
+    summary: nonEmptyTextSchema("Two or three sentences: where things stand and why."),
+    achieved: { type: "array", maxItems: 5, items: textSchema("A milestone already reached, one short line.") },
+    obstacles: { type: "array", maxItems: 4, items: textSchema("What stands in the way, one short line.") },
+    nextSteps: { type: "array", maxItems: 3, items: textSchema("A concrete step that would bring the goal nearer, one short line.") },
+  },
+  required: ["progress", "summary", "achieved", "obstacles", "nextSteps"],
+  additionalProperties: false,
+};
+
+// Rostra's Search (runtime/placeFeed.js): what ordinary people in one place are
+// posting, for the place a player opens in the Search tab. Everything but the
+// author and the text is optional, and the list carries no count to fail: an
+// answer two posts long, or twenty, still shows (runtime/placeFeed.js keeps what
+// a feed holds), where a bound here would cost the player the whole request.
+const PLACE_FEED_SCHEMA = {
+  type: "object",
+  description: "The posts ordinary people in one place are writing today, and what the place is talking about.",
+  properties: {
+    posts: {
+      type: "array",
+      description: "Ten to twelve posts, newest first.",
+      items: {
+        type: "object",
+        properties: {
+          author: nonEmptyTextSchema("The name the poster goes by: a full name, a first name or a nickname, as people of this place and time are called."),
+          handle: textSchema("Their account name, with no @ and no spaces (mariakowal88). Blank in a world that has no such thing."),
+          about: textSchema("Who they are in a few words, as a profile line would put it: night-shift nurse, Lviv."),
+          text: nonEmptyTextSchema("The post itself, in the poster's own voice: one to three short sentences."),
+          filler: { type: "boolean", description: "true for a post that has nothing to do with the events of the day: a lost cat, a recipe, last night's match." },
+          minutesAgo: { type: "number", minimum: 0, description: "How long ago it was posted, in minutes: 0 for just now, none older than three days (4320)." },
+          likes: { type: "number", minimum: 0, description: "Whole number. Small for a local account; one or two posts may have caught fire." },
+          reposts: { type: "number", minimum: 0, description: "Whole number, usually well below the likes." },
+          replies: { type: "number", minimum: 0, description: "Whole number." },
+        },
+        required: ["author", "text"],
+        additionalProperties: false,
+      },
+    },
+    trends: {
+      type: "array",
+      description: "Three to five things this place is talking about today, a few words each, as a trending list names them.",
+      maxItems: PLACE_FEED_MAX_TRENDS,
+      items: nonEmptyTextSchema("One trend: a few words or a tag."),
+    },
+  },
+  required: ["posts"],
+  additionalProperties: false,
+};
+
+// Rostra's first posts (runtime/socialFeed.js rostraRefreshRules): what the
+// empty feed's Refresh asks for. The posts' shape is the time skip's
+// (SOCIAL_POSTS_SENT_SCHEMA), and the answer is read as a skip's posts are
+// (readSkipPosts): one that is not a person's is left out, never the request.
+const ROSTRA_FEED_SCHEMA = {
+  type: "object",
+  description: "The first posts on Rostra, by the people who make the news.",
+  properties: { posts: SOCIAL_POSTS_SENT_SCHEMA },
+  required: ["posts"],
+  additionalProperties: false,
+};
+
+// The war room (GameUI/warRoom.jsx): what the player's generals answer when he
+// speaks to them over a battlefield, the orders they took and, the first time,
+// what they are called. A general is named by his army ("1st Army"), never by
+// a number of the game's own. The lists carry no count to fail (and Gemini
+// refuses a bound on a list of objects): warRoomContext.js keeps what a turn
+// of talk holds.
+const WAR_ROOM_SCHEMA = {
+  type: "object",
+  description: "What the generals say to the commander now, and the orders they have accepted.",
+  properties: {
+    lines: {
+      type: "array",
+      description: "What is said, in the order it is said: one to three generals, each once.",
+      items: {
+        type: "object",
+        properties: {
+          speaker: nonEmptyTextSchema("The army whose general speaks, exactly as the prompt lists it: 1st Army."),
+          text: nonEmptyTextSchema("What he says: one to three sentences in his own voice."),
+          stance: {
+            type: "string",
+            enum: [...WAR_ROOM_STANCES],
+            description: "accepts: he takes an order he was just given. objects: he argues against an order he was just given; it is then no order yet and his army is left out of orders. speaks: anything else.",
+          },
+        },
+        required: ["speaker", "text", "stance"],
+        additionalProperties: false,
+      },
+    },
+    orders: {
+      type: "array",
+      description: "The orders the generals accepted in this exchange, one an army at most. Empty when nothing was ordered, or an order was argued against and not repeated.",
+      items: {
+        type: "object",
+        properties: {
+          command: nonEmptyTextSchema("The army ordered, exactly as the prompt lists it: 2nd Army."),
+          order: { type: "string", enum: [...WAR_ROOM_ORDERS], description: "What it is told to do." },
+          objective: textSchema("For an order aimed at a place: the place, as the prompt's list writes it (city: Kharkiv). Blank otherwise."),
+        },
+        required: ["command", "order"],
+        additionalProperties: false,
+      },
+    },
+    generals: {
+      type: "array",
+      description: "Only when the prompt asks for names: every general's rank and name, in the order the prompt lists the armies.",
+      items: textSchema("One general's rank and name, as that army writes them at this date."),
+    },
+  },
+  required: ["lines"],
+  additionalProperties: false,
+};
+
+// A first reading of a polity with neither a stat sheet nor a rated service asks
+// for both in ONE request (gameplay.js ensureCountryAssessed): the stat-sheet
+// tool, standard or scenario-defined, with the intelligence assessment's own
+// fields added LAST, so the rating is written after the numbers it rests on.
+// Only the tool shown to the model changes: the field is a transport field,
+// taken off the answer before the sheet is validated, and no other request
+// carries it.
+// Who may read an event (`audience`) is not sent. Sent just before
+// combatants, it had Gemini leave combatants empty on the battles of a war its
+// skip started, so the war was dropped and no front opened (2026-10-30, two
+// answers against one with it left out). The answer is still read against the
+// whole schema.
+export const withEventAudience = (tool) => {
+  let changed = false;
+  const visit = (node) => {
+    if (!node || typeof node !== "object") return node;
+    if (Array.isArray(node)) {
+      const next = node.map(visit);
+      return next.some((entry, index) => entry !== node[index]) ? next : node;
+    }
+    let out = node;
+    for (const [key, value] of Object.entries(node)) {
+      const next = visit(value);
+      if (next !== value) {
+        out = out === node ? { ...node } : out;
+        out[key] = next;
+      }
+    }
+    const properties = out.properties;
+    if (properties && typeof properties === "object" && properties.audience && properties.combatants) {
+      const { audience: _audience, ...rest } = properties;
+      out = { ...out, properties: rest };
+      if (Array.isArray(out.required)) out.required = out.required.filter((name) => name !== "audience");
+      changed = true;
+    }
+    return out;
+  };
+  const schema = visit(tool?.schema);
+  return changed ? { ...tool, schema } : tool;
+};
+
+export const INTELLIGENCE_RATING_FIELD = "intelligenceService";
+export const withIntelligenceRating = (tool) => {
+  if (!tool?.schema?.properties) return tool;
+  return {
+    ...tool,
+    description: `${tool.description} Also rate the polity's intelligence service in ${INTELLIGENCE_RATING_FIELD}.`,
+    schema: {
+      ...tool.schema,
+      properties: {
+        ...tool.schema.properties,
+        [INTELLIGENCE_RATING_FIELD]: {
+          ...INTELLIGENCE_ASSESSMENT_SCHEMA,
+          description: "The polity's intelligence service as it stands on the current date: how well it reads other governments and keeps its own secrets. Written after the sheet's values.",
+        },
+      },
+      required: [...(Array.isArray(tool.schema.required) ? tool.schema.required : []), INTELLIGENCE_RATING_FIELD],
+    },
+  };
+};
+
+// Groups switched off for a game (server/gameFeatures.js): the same tool with
+// groupOps taken out of every impacts object, so the model is never offered the
+// field. Only the tool shown to the model changes; the payload is validated
+// against the full schema, and validateGeneratedWorldChanges (gameplay.js)
+// leaves out any groupOps a model writes anyway.
+const dropGroupOps = (schema) => {
+  if (Array.isArray(schema)) return schema.map(dropGroupOps);
+  if (!schema || typeof schema !== "object") return schema;
+  return Object.fromEntries(Object.entries(schema).map(([key, value]) => [
+    key,
+    key === "properties" && value && typeof value === "object" && !Array.isArray(value)
+      ? Object.fromEntries(Object.entries(value)
+        .filter(([field]) => field !== "groupOps")
+        .map(([field, entry]) => [field, dropGroupOps(entry)]))
+      : dropGroupOps(value),
+  ]));
+};
+export const withoutGroupOps = (tool) => (tool?.schema ? { ...tool, schema: dropGroupOps(tool.schema) } : tool);
+
+// Fronts on for a game (AI/frontsGate.js): a time skip's tool with the
+// battlefields' orders in its contract. Any other tool, and a skip's tool that
+// already has the field, comes back as it was.
+export const withFrontOrders = (tool) => {
+  const properties = tool?.schema?.properties;
+  if (!properties?.events || !properties?.stopDate || properties[FRONT_ORDERS_FIELD]) return tool;
+  return {
+    ...tool,
+    schema: {
+      ...tool.schema,
+      properties: { ...properties, [FRONT_ORDERS_FIELD]: JUMP_FORWARD_SCHEMA.properties[FRONT_ORDERS_FIELD] },
+      // Required in what is SENT: an answer then always says what its
+      // battlefields were told, if only that nothing changed (""). A field a
+      // model may leave out is one a small model does leave out: a live skip
+      // with a battle in every other event came back without it. The answer
+      // is still read without the field (the task's own schema, above).
+      required: [...new Set([...(Array.isArray(tool.schema.required) ? tool.schema.required : []), FRONT_ORDERS_FIELD])],
+    },
+  };
+};
+
+// Fronts on, the same: a time skip's tool with the figures the war needs
+// (warFiguresPrompt.js) in its contract, after everything the turn itself
+// says, and required for the same reason as the orders: "" when no country
+// wants any.
+export const withWarFigures = (tool) => {
+  const properties = tool?.schema?.properties;
+  if (!properties?.events || !properties?.stopDate || properties[WAR_FIGURES_FIELD]) return tool;
+  return {
+    ...tool,
+    schema: {
+      ...tool.schema,
+      properties: { ...properties, [WAR_FIGURES_FIELD]: JUMP_FORWARD_SCHEMA.properties[WAR_FIGURES_FIELD] },
+      required: [...new Set([...(Array.isArray(tool.schema.required) ? tool.schema.required : []), WAR_FIGURES_FIELD])],
+    },
+  };
+};
+
+// A time skip's tool with every event's impacts required in what is SENT: {}
+// for an event that changes nothing. Optional, gemini-3.5-flash-lite left the
+// object off every event of a live skip, the changes it had planned in its own
+// reasoning included (2026-11-03: a Urals tank works' projectOps it named and
+// then never wrote; ten events, no impacts on any). Required, the same request
+// came back with impacts on every event, {} on the seven that changed nothing.
+// The answer is still read without it (the task's own schema).
+//
+// And its one-line digest, for the same reason: optional, a small model leaves
+// it off, and a later skip then shows that event's history as a cut of its
+// story instead (promptContext.js). Both stay optional in a save.
+export const withEventImpacts = (tool) => {
+  const event = tool?.schema?.properties?.events?.items;
+  if (!tool?.schema?.properties?.stopDate || !event?.properties?.impacts) return tool;
+  const required = Array.isArray(event.required) ? event.required : [];
+  const asked = ["impacts", ...(event.properties.digest ? ["digest"] : [])].filter((name) => !required.includes(name));
+  if (!asked.length) return tool;
+  const events = tool.schema.properties.events;
+  return {
+    ...tool,
+    schema: {
+      ...tool.schema,
+      properties: { ...tool.schema.properties, events: { ...events, items: { ...event, required: [...required, ...asked] } } },
+    },
+  };
+};
+
+// A time skip's tool as this game has Rostra (server/gameFeatures.js
+// socialMedia). On, with its social posts after everything else it is to write
+// but the riders foldJumpTool adds (the agents' reports, the history): after
+// the battlefields' orders and the players' advice, which withFrontOrders and
+// withSeatAdvice put at the end. Posts are what an answer that runs out of room
+// can best do without, and the last field before the riders is the one
+// gameplay.js can still cut away and keep the turn (parseWithoutTrailingFields).
+// Off, without the field, so the skip is not asked for posts nobody would see.
+// `polls`: the player has an open poll, so the public's answer to it is asked
+// for too, just before the posts (a cut that falls among the posts keeps it).
+// Any other tool comes back as it was.
+export const withSocialPosts = (tool, on = true, { polls = false } = {}) => {
+  const properties = tool?.schema?.properties;
+  if (!properties?.events || !properties[SOCIAL_POSTS_FIELD]) return tool;
+  const { [SOCIAL_POSTS_FIELD]: posts, [POLL_RESULTS_FIELD]: _asked, ...rest } = properties;
+  if (!on) return { ...tool, schema: { ...tool.schema, properties: rest } };
+  return {
+    ...tool,
+    schema: {
+      ...tool.schema,
+      properties: { ...rest, ...(polls ? { [POLL_RESULTS_FIELD]: POLL_RESULTS_SENT_SCHEMA } : {}), [SOCIAL_POSTS_FIELD]: posts },
+    },
+  };
+};
+
+export const GAMEPLAY_SCHEMAS = Object.freeze({
+  spyIntercept: SPY_INTERCEPT_SCHEMA,
+  intelligenceAssessment: INTELLIGENCE_ASSESSMENT_SCHEMA,
+  politicalLandscape: POLITICAL_LANDSCAPE_SCHEMA,
+  goalProgress: GOAL_PROGRESS_SCHEMA,
+  placeFeed: PLACE_FEED_SCHEMA,
+  rostraFeed: ROSTRA_FEED_SCHEMA,
+  warRoom: WAR_ROOM_SCHEMA,
+  actions: ACTIONS_SCHEMA,
+  jumpForward: JUMP_ANSWER_CHECKED_SCHEMA,
+  autoJumpForward: JUMP_ANSWER_CHECKED_SCHEMA,
+  descriptionToAction: DESCRIPTION_TO_ACTION_SCHEMA,
+  demandCheck: DEMAND_CHECK_SCHEMA,
+  chatActions: CHAT_ACTIONS_SCHEMA,
+  eventConsolidator: EVENT_CONSOLIDATOR_SCHEMA,
+  interactiveCreation: INTERACTIVE_CREATION_SCHEMA,
+  interactiveExecutor: INTERACTIVE_EXECUTOR_SCHEMA,
+  interactiveSummary: INTERACTIVE_SUMMARY_SCHEMA,
+  gameMaster: GAME_MASTER_SCHEMA,
+  unitDirector: UNIT_DIRECTOR_SCHEMA,
+  structureDirector: STRUCTURE_DIRECTOR_SCHEMA,
+  timelineCurator: TIMELINE_CURATOR_SCHEMA,
+  worldMotionRepair: WORLD_MOTION_REPAIR_SCHEMA,
+  territoryDirector: TERRITORY_DIRECTOR_SCHEMA,
+  geographyResolver: GEOGRAPHY_RESOLVER_SCHEMA,
+  countryStatSheet: COUNTRY_STAT_SHEET_SCHEMA,
+  idleDiplomacy: IDLE_DIPLOMACY_SCHEMA,
+  pregameHistory: PREGAME_HISTORY_SCHEMA,
+  projects: PROJECTS_SCHEMA,
+});
+
+const makeTool = (name, description, schema) => Object.freeze({ name, description, schema });
+
+export const ACTIONS_TOOL = makeTool(
+  "submit_actions",
+  "Submit strategic topics of concern and their suggested player actions.",
+  ACTIONS_SCHEMA,
+);
+
+export const JUMP_FORWARD_TOOL = makeTool(
+  "submit_jump_result",
+  "Submit the events, stop date, summary and resolved-action state from a timeline jump.",
+  JUMP_FORWARD_LEAN_SCHEMA,
+);
+
+export const AUTO_JUMP_FORWARD_TOOL = makeTool(
+  "submit_jump_result",
+  "Submit the events and result of an automatic timeline jump that stops at the next notable moment.",
+  JUMP_FORWARD_LEAN_SCHEMA,
+);
+
+// The agents' reports as a folded skip is SENT them: the agents' own shape
+// (SPY_INTERCEPT_SCHEMA) with the agent's key, and none of its field notes.
+// The [Agents' Reports] block says what each field holds (gameplay.js
+// buildFoldedAgentReportsBlock) and each agent's brief says how to judge it;
+// in the contract the notes were 1,300 of its 2,200 characters, on a request
+// held under the size Gemini takes (foldedSkipSent.test.js). So is a text's
+// minLength: each report is checked against the full schema when it is filed
+// (foldedTurnReview), and one with an empty field costs that report only.
+const withoutMinLength = (schema) => {
+  if (Array.isArray(schema)) return schema.map(withoutMinLength);
+  if (!schema || typeof schema !== "object") return schema;
+  return Object.fromEntries(Object.entries(schema)
+    .filter(([key]) => key !== "minLength")
+    .map(([key, value]) => [key, withoutMinLength(value)]));
+};
+const FOLDED_AGENT_REPORTS_SCHEMA = {
+  type: "array",
+  description: "One report per agent under [Agents' Reports]; rules there.",
+  items: withoutMinLength(stripNestedSchemaDescriptions({
+    type: "object",
+    properties: {
+      agent: { type: "string" },
+      ...SPY_INTERCEPT_SCHEMA.properties,
+    },
+    required: ["agent", "exchanges"],
+    additionalProperties: false,
+  })),
+};
+
+// And the history fold: the consolidator's fields and entry shapes, without
+// their descriptions. The job in the prompt says what each tier is, and each
+// entry is judged when it is read (historyConsolidation.js
+// judgeSkipHistoryAnswer).
+const FOLDED_HISTORY_SCHEMA = {
+  type: "object",
+  description: "Only for the history job at the end of the prompt; else leave it out.",
+  properties: {
+    summary: { type: "string" },
+    years: { type: "array", items: HISTORY_YEAR_ITEM },
+    canon: { type: "array", items: HISTORY_CANON_ITEM },
+    eras: { type: "array", items: HISTORY_ERA_ITEM },
+    document: { type: "string" },
+  },
+  required: ["summary"],
+  additionalProperties: false,
+};
+
+// A skip's tool as the folded contract (see "The folded time skip"): the board
+// under each event's impacts when `board` is set (a skip with nothing on the
+// board is not asked to keep one), the agents' reports when `agentReports` is,
+// and the history document when `history` is. Takes the tool the task would
+// have been sent, so a scenario's own stat keys (getGameplayToolForStatIndices)
+// are kept. The reports come after the events they have to agree with, and the
+// history last of all: it is the longest thing in the answer and the one an
+// answer cut short can best do without. Anything that is not a skip's tool, and
+// a skip with none of the three, comes back as it was.
+export const foldJumpTool = (tool, { board = true, agentReports = false, history = false } = {}) => {
+  const events = tool?.schema?.properties?.events;
+  const impacts = events?.items?.properties?.impacts;
+  if (!impacts?.properties || (!board && !agentReports && !history)) return tool;
+  return {
+    ...tool,
+    schema: {
+      ...tool.schema,
+      properties: {
+        ...tool.schema.properties,
+        events: board ? {
+          ...events,
+          items: {
+            ...events.items,
+            properties: {
+              ...events.items.properties,
+              impacts: { ...impacts, properties: { ...impacts.properties, projectOps: foldedProjectOpsSchema } },
+            },
+          },
+        } : events,
+        ...(agentReports ? { [AGENT_REPORTS_FIELD]: FOLDED_AGENT_REPORTS_SCHEMA } : {}),
+        ...(history ? { [HISTORY_FIELD]: FOLDED_HISTORY_SCHEMA } : {}),
+      },
+    },
+  };
+};
+
+export const DESCRIPTION_TO_ACTION_TOOL = makeTool(
+  "submit_description_to_action",
+  "Submit the structured action or diplomatic chat command derived from the player's freeform intent.",
+  DESCRIPTION_TO_ACTION_SCHEMA,
+);
+
+export const CHAT_ACTIONS_TOOL = makeTool(
+  "submit_chat_actions",
+  "Submit this turn of the conversation: every AI-controlled participant's actions, in order.",
+  CHAT_ACTIONS_SCHEMA,
+);
+
+export const DEMAND_CHECK_TOOL = makeTool(
+  "submit_demand_check",
+  "Submit what this reply does about a demand between an overlord and its own puppet state.",
+  DEMAND_CHECK_SCHEMA,
+);
+
+export const EVENT_CONSOLIDATOR_TOOL = makeTool(
+  "submit_event_consolidation",
+  "Submit a concise continuity summary of the supplied campaign events and chats, and the campaign's history document revised to include them.",
+  EVENT_CONSOLIDATOR_SCHEMA,
+);
+
+export const INTERACTIVE_CREATION_TOOL = makeTool(
+  "submit_interactive_creation",
+  "Submit the opening of a new interactive event and the choices available to the player.",
+  INTERACTIVE_CREATION_SCHEMA,
+);
+
+export const INTERACTIVE_EXECUTOR_TOOL = makeTool(
+  "submit_interactive_execution",
+  "Submit the result of the player's choice in the interactive event and either new choices or a resolved state.",
+  INTERACTIVE_EXECUTOR_SCHEMA,
+);
+
+export const INTERACTIVE_SUMMARY_TOOL = makeTool(
+  "submit_interactive_summary",
+  "Submit the final campaign event produced by a finished interactive event.",
+  INTERACTIVE_SUMMARY_SCHEMA,
+);
+
+export const PROJECTS_TOOL = makeTool(
+  "submit_project_ops",
+  "Submit the Projects & Operations board changes that follow from the events just simulated.",
+  PROJECTS_SCHEMA,
+);
+
+export const GAME_MASTER_TOOL = makeTool(
+  "submit_game_master",
+  "Submit the compact provider transport for a previewable native GM transaction. Native code decodes and validates the structured transaction; nothing is applied by this call.",
+  GAME_MASTER_TRANSPORT_SCHEMA,
+);
+
+export const TIMELINE_CURATOR_TOOL = makeTool(
+  "submit_timeline_curator",
+  "Submit conservative semantic judgments for newly generated timeline events.",
+  TIMELINE_CURATOR_SCHEMA,
+);
+
+export const UNIT_DIRECTOR_TOOL = makeTool(
+  "submit_unit_director",
+  "Submit conservative persistent-unit operations for the supplied military events.",
+  UNIT_DIRECTOR_SCHEMA,
+);
+
+export const STRUCTURE_DIRECTOR_TOOL = makeTool(
+  "submit_structure_director",
+  "Submit the new structures the supplied events built, opened or completed.",
+  STRUCTURE_DIRECTOR_SCHEMA,
+);
+
+export const WORLD_MOTION_REPAIR_TOOL = makeTool(
+  "submit_world_motion_repair",
+  "Submit exactly one semantic update for one existing persistent storyline. This tool cannot create events or mutate any other canonical ledger.",
+  WORLD_MOTION_REPAIR_SCHEMA,
+);
+
+export const TERRITORY_DIRECTOR_TOOL = makeTool(
+  "submit_territory_director",
+  "Submit conservative de-facto territorial control operations for the supplied events.",
+  TERRITORY_DIRECTOR_SCHEMA,
+);
+
+export const GEOGRAPHY_RESOLVER_TOOL = makeTool(
+  "submit_geography_resolution",
+  "Resolve unresolved human place or historical-area labels to exact supplied map region ids without deciding territorial outcomes.",
+  GEOGRAPHY_RESOLVER_SCHEMA,
+);
+
+export const COUNTRY_STAT_SHEET_TOOL = makeTool(
+  "submit_country_stat_sheet",
+  "Submit the bounded regional national-statistics payload. Native code expands regional macro estimates into the exact live-map territorial ledger and derives aggregate population/GDP fields before persistence.",
+  COUNTRY_STAT_GENERATION_SCHEMA,
+);
+
+export const IDLE_DIPLOMACY_TOOL = makeTool(
+  "submit_idle_diplomacy",
+  "Submit the quiet-moment world pulse: at most one short unprompted diplomatic note, "
+  + "at most two small unit movements, and at most one intelligence sighting. Every part "
+  + "is optional and silence is a normal answer.",
+  IDLE_DIPLOMACY_SCHEMA,
+);
+
+export const PREGAME_HISTORY_TOOL = makeTool(
+  "submit_pregame_history",
+  "Submit the compact provider transport for the pre-game backstory and Round-Zero canonical bootstrap. Native code decodes and validates the full structured payload.",
+  PREGAME_HISTORY_TRANSPORT_SCHEMA,
+);
+
+export const SPY_INTERCEPT_TOOL = makeTool(
+  "submit_spy_intercept",
+  "Submit the diplomatic exchanges a planted spy intercepted between the target polity and others.",
+  SPY_INTERCEPT_SCHEMA,
+);
+
+export const POLITICAL_LANDSCAPE_TOOL = makeTool(
+  "submit_political_landscape",
+  "Submit the target polity's government and its main parties or factions.",
+  POLITICAL_LANDSCAPE_SCHEMA,
+);
+
+export const GOAL_PROGRESS_TOOL = makeTool(
+  "submit_goal_progress",
+  "Submit the reading of how far the standing goal has come.",
+  GOAL_PROGRESS_SCHEMA,
+);
+
+export const INTELLIGENCE_ASSESSMENT_TOOL = makeTool(
+  "submit_intelligence_assessment",
+  "Submit the assessment of the target polity's intelligence service.",
+  INTELLIGENCE_ASSESSMENT_SCHEMA,
+);
+
+export const PLACE_FEED_TOOL = makeTool(
+  "submit_place_feed",
+  "Submit the posts ordinary people in the place are writing today, and what the place is talking about.",
+  PLACE_FEED_SCHEMA,
+);
+
+export const ROSTRA_FEED_TOOL = makeTool(
+  "submit_rostra_posts",
+  "Submit the posts the people who make the news are writing on Rostra.",
+  ROSTRA_FEED_SCHEMA,
+);
+
+export const WAR_ROOM_TOOL = makeTool(
+  "submit_war_room_reply",
+  "Submit what the generals say to the commander, and the orders they have accepted.",
+  WAR_ROOM_SCHEMA,
+);
+
+export const GAMEPLAY_TOOLS = Object.freeze({
+  spyIntercept: SPY_INTERCEPT_TOOL,
+  intelligenceAssessment: INTELLIGENCE_ASSESSMENT_TOOL,
+  politicalLandscape: POLITICAL_LANDSCAPE_TOOL,
+  goalProgress: GOAL_PROGRESS_TOOL,
+  placeFeed: PLACE_FEED_TOOL,
+  rostraFeed: ROSTRA_FEED_TOOL,
+  warRoom: WAR_ROOM_TOOL,
+  actions: ACTIONS_TOOL,
+  jumpForward: JUMP_FORWARD_TOOL,
+  autoJumpForward: AUTO_JUMP_FORWARD_TOOL,
+  descriptionToAction: DESCRIPTION_TO_ACTION_TOOL,
+  demandCheck: DEMAND_CHECK_TOOL,
+  chatActions: CHAT_ACTIONS_TOOL,
+  eventConsolidator: EVENT_CONSOLIDATOR_TOOL,
+  interactiveCreation: INTERACTIVE_CREATION_TOOL,
+  interactiveExecutor: INTERACTIVE_EXECUTOR_TOOL,
+  interactiveSummary: INTERACTIVE_SUMMARY_TOOL,
+  gameMaster: GAME_MASTER_TOOL,
+  unitDirector: UNIT_DIRECTOR_TOOL,
+  structureDirector: STRUCTURE_DIRECTOR_TOOL,
+  timelineCurator: TIMELINE_CURATOR_TOOL,
+  worldMotionRepair: WORLD_MOTION_REPAIR_TOOL,
+  territoryDirector: TERRITORY_DIRECTOR_TOOL,
+  geographyResolver: GEOGRAPHY_RESOLVER_TOOL,
+  countryStatSheet: COUNTRY_STAT_SHEET_TOOL,
+  idleDiplomacy: IDLE_DIPLOMACY_TOOL,
+  pregameHistory: PREGAME_HISTORY_TOOL,
+  projects: PROJECTS_TOOL,
+});
+
+
+export const getGameplayTool = (taskKey) => GAMEPLAY_TOOLS[taskKey] ?? null;
+
+const STOCK_STAT_INDEX_KEYS = new Set([
+  "sovereignty",
+  "foodAutonomy",
+  "energyAutonomy",
+  "economicIndependence",
+  "internalSecurity",
+  "internationalReputation",
+]);
+
+const looksLikeStatIndicesSchema = (schema) => {
+  if (!schema || typeof schema !== "object" || Array.isArray(schema) || schema.type !== "object") return false;
+  const propertyKeys = Object.keys(schema.properties || {});
+  return propertyKeys.some((key) => STOCK_STAT_INDEX_KEYS.has(key)) || /strategic index/i.test(String(schema.description || ""));
+};
+
+// Gemini strips JSON Schema's additionalProperties because its function declaration
+// dialect does not support it. For a custom scenario, therefore, an "open" indices
+// object is not enough: Gemini would only see the stock six. This produces a
+// per-call tool clone whose declared properties are the scenario's exact keys.
+// The static schema remains open for provider-agnostic validation; this helper is
+// transport guidance, not a second source of truth.
+export const getGameplayToolForStatIndices = (taskKey, rows, { custom = false } = {}) => {
+  const tool = getGameplayTool(taskKey);
+  if (!tool || !custom || !Array.isArray(rows) || !rows.length) return tool;
+
+  const statProperties = Object.fromEntries(rows.map((row) => [String(row?.key || "").trim(), {
+    type: "integer",
+    minimum: 0,
+    maximum: 100,
+    description: String(row?.description || row?.label || "Scenario-defined strategic index").trim(),
+  }]).filter(([key]) => key));
+  const statKeys = Object.keys(statProperties);
+  if (!statKeys.length) return tool;
+  const complete = taskKey === "countryStatSheet";
+
+  const rewrite = (value, parentKey = "") => {
+    if (Array.isArray(value)) return value.map((entry) => rewrite(entry));
+    if (!value || typeof value !== "object") return value;
+
+    if (parentKey === "indices" && looksLikeStatIndicesSchema(value)) {
+      return {
+        ...value,
+        properties: statProperties,
+        ...(complete ? { required: statKeys } : { required: undefined }),
+        additionalProperties: false,
+        minProperties: complete ? statKeys.length : value.minProperties,
+        maxProperties: statKeys.length,
+      };
+    }
+
+    return Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, rewrite(entry, key)]));
+  };
+
+  const schema = rewrite(tool.schema);
+  return { ...tool, schema };
+};
+
+const statSchemaForDefinition = (row) => {
+  const kind = String(row?.kind || "number").trim().toLowerCase();
+  const schema = {
+    type: kind === "index" && Number(row?.decimals || 0) === 0 ? "integer" : "number",
+    description: String(row?.description || row?.label || "Scenario-defined statistic").trim(),
+  };
+  if (Number.isFinite(Number(row?.minimum))) schema.minimum = Number(row.minimum);
+  if (Number.isFinite(Number(row?.maximum))) schema.maximum = Number(row.maximum);
+  if (kind === "index") {
+    schema.minimum = 0;
+    schema.maximum = 100;
+  }
+  return schema;
+};
+
+// The backend in a request's schema.
+export const STATS_BACKEND_SCHEMA = Object.freeze({
+  type: "object",
+  description: "Hidden engine figures the player never sees: what this polity's armies are raised from and paid with. Worked out first; the scenario's own values then say the same thing.",
+  properties: {
+    population: { type: "number", description: "Its people, as a plain count." },
+    gdp: { type: "number", description: "The size of its economy in a year, in one unit used for every polity of this world (any unit, as long as it is the same for all)." },
+    budgetBalance: { type: "number", description: "Its treasury's balance for the year as a percentage of that economy: above 0 a surplus, below 0 a deficit." },
+    publicDebt: { type: "number", description: "What its treasury owes, as a percentage of that economy." },
+  },
+  required: [...STATS_BACKEND_KEYS],
+  additionalProperties: false,
+});
+
+// The same in a patch a turn writes: whichever of the four changed.
+export const STATS_BACKEND_PATCH_SCHEMA = Object.freeze({
+  type: "object",
+  description: "The hidden backend under this polity's sheet, moved in the same patch when what happened also moved its people or its economy: only the figures that changed, as absolute values.",
+  properties: STATS_BACKEND_SCHEMA.properties,
+  additionalProperties: false,
+});
+
+const customStatsProperties = (rows) => Object.fromEntries(
+  (Array.isArray(rows) ? rows : [])
+    .map((row) => [String(row?.key || "").trim(), statSchemaForDefinition(row)])
+    .filter(([key]) => key),
+);
+
+const looksLikeStatsUpdateSchema = (schema) => Boolean(
+  schema && typeof schema === "object" && !Array.isArray(schema) && schema.type === "object"
+  && schema.properties && (schema.properties.indices || schema.properties.economy || schema.properties.stability)
+);
+
+// Full custom sheets are intentionally distinct from the standard modern Stats
+// schema. They expose only generic numeric values defined by the scenario, so a
+// medieval/custom setting is not forced to generate GDP, unemployment, debt, or
+// any other modern field merely because those exist in the stock UI.
+export const getGameplayToolForCustomStatSheet = (taskKey, rows, { custom = false } = {}) => {
+  const tool = getGameplayTool(taskKey);
+  if (!tool || !custom || !Array.isArray(rows) || !rows.length) return tool;
+
+  const properties = customStatsProperties(rows);
+  const keys = Object.keys(properties);
+  if (!keys.length) return tool;
+
+  if (taskKey === "countryStatSheet") {
+    return {
+      ...tool,
+      description: "Submit the complete scenario-defined National Stats sheet. These are generic persistent numeric values; the scenario, not the modern economy schema, defines what they mean.",
+      schema: {
+        type: "object",
+        properties: {
+          customStats: {
+            type: "object",
+            description: "Complete scenario-defined Stats values using exactly the supplied machine keys.",
+            properties,
+            required: keys,
+            minProperties: keys.length,
+            maxProperties: keys.length,
+            additionalProperties: false,
+          },
+          // What the game's own arithmetic reads, which this scenario's player
+          // never sees (runtime/statsBackend.js): worked out with the sheet.
+          [STATS_BACKEND_FIELD]: STATS_BACKEND_SCHEMA,
+        },
+        required: ["customStats", STATS_BACKEND_FIELD],
+        additionalProperties: false,
+      },
+    };
+  }
+
+  // The GM uses a deliberately shallow provider transport: countryStatPatchesJson
+  // and eventsJson are JSON ARRAY TEXT rather than nested tool objects. The generic
+  // schema rewrite below therefore cannot reach patch.customStats or
+  // impacts.polityChanges[].stats. Put the live scenario contract on those string
+  // fields themselves so providers see the exact custom machine keys before they
+  // author the JSON text. Native validation still owns the decoded transaction.
+  if (taskKey === "gameMaster") {
+    const keyList = keys.join(", ");
+    const sampleKey = keys[0];
+    const patchDescription =
+      `JSON array text for authoritative country Stats patches in this custom-sheet scenario. `
+      + `Numeric Stats MUST be written only as patch.customStats using these exact machine keys: ${keyList}. `
+      + `Do not use population, economy, indices, stability, or gdpBreakdown. `
+      + `The hidden backend the game's own arithmetic reads may be corrected in the same patch, as patch.${STATS_BACKEND_FIELD}: {"population":0,"gdp":0,"budgetBalance":0,"publicDebt":0}, any of the four. `
+      + `Example: [{"country":"Full Polity Name","patch":{"customStats":{"${sampleKey}":1}},"eventIndexes":[],"reason":""}]. `
+      + "Use only the requested customStats keys; values are absolute, not deltas.";
+    const eventDescription =
+      `JSON array text for canonical event objects. This scenario uses a custom National Stats sheet. `
+      + `If an event changes Stats through impacts.polityChanges[].stats, numeric Stats MUST be under customStats `
+      + `using only these exact machine keys: ${keyList}. Do not use population, economy, indices, stability, or gdpBreakdown. `
+      + `${GM_EVENTS_POSTURE_NOTE} Use [] when there are no events.`;
+
+    return {
+      ...tool,
+      description:
+        `${tool.description} This scenario has a custom National Stats sheet; any Stats mutation must use the exact live customStats machine keys.`,
+      schema: {
+        ...tool.schema,
+        properties: {
+          ...tool.schema.properties,
+          eventsJson: {
+            ...tool.schema.properties?.eventsJson,
+            description: eventDescription,
+          },
+          countryStatPatchesJson: {
+            ...tool.schema.properties?.countryStatPatchesJson,
+            description: patchDescription,
+          },
+        },
+      },
+    };
+  }
+
+  const rewrite = (value, parentKey = "") => {
+    if (Array.isArray(value)) return value.map((entry) => rewrite(entry));
+    if (!value || typeof value !== "object") return value;
+
+    if (parentKey === "customStats") {
+      return {
+        ...value,
+        properties,
+        additionalProperties: false,
+        maxProperties: keys.length,
+      };
+    }
+
+    // Ordinary turn/event Stats patches on a custom sheet retain only identity
+    // metadata plus customStats. This keeps hidden modern economy/index fields
+    // out of the model's tool vocabulary instead of generating unused state.
+    if (parentKey === "stats" && looksLikeStatsUpdateSchema(value)) {
+      const keep = {};
+      for (const key of ["capital", "continent", "government", "leader"]) {
+        if (value.properties?.[key]) keep[key] = rewrite(value.properties[key], key);
+      }
+      keep.customStats = {
+        type: "object",
+        description: "Only scenario-defined values that actually changed this period. Values are absolute, not deltas.",
+        properties,
+        additionalProperties: false,
+        maxProperties: keys.length,
+      };
+      // The layer under them, moved in the same patch (runtime/statsBackend.js).
+      keep[STATS_BACKEND_FIELD] = STATS_BACKEND_PATCH_SCHEMA;
+      return { ...value, properties: keep, additionalProperties: false };
+    }
+
+    if (parentKey === "patch" && looksLikeStatsUpdateSchema(value)) {
+      const keep = {};
+      for (const key of ["capital", "continent", "government", "leader"]) {
+        if (value.properties?.[key]) keep[key] = rewrite(value.properties[key], key);
+      }
+      keep.customStats = {
+        type: "object",
+        description: "Scenario-defined Stats corrections using only exact live keys.",
+        properties,
+        additionalProperties: false,
+        maxProperties: keys.length,
+      };
+      keep[STATS_BACKEND_FIELD] = STATS_BACKEND_PATCH_SCHEMA;
+      return { ...value, properties: keep, additionalProperties: false };
+    }
+
+    return Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, rewrite(entry, key)]));
+  };
+
+  return { ...tool, schema: rewrite(tool.schema) };
+};
+
+const valueType = (value) => {
+  if (value === null) return "null";
+  if (Array.isArray(value)) return "array";
+  return typeof value;
+};
+
+const propertyPath = (path, key) =>
+  /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(key) ? `${path}.${key}` : `${path}[${JSON.stringify(key)}]`;
+
+const validateAgainstSchema = (schema, value, path) => {
+  if (Array.isArray(schema.anyOf)) {
+    const errors = schema.anyOf.map((candidate) => validateAgainstSchema(candidate, value, path));
+    if (errors.some((error) => !error)) return "";
+    return `${path} did not match any allowed schema: ${errors.join(" ")}`;
+  }
+
+  const actualType = valueType(value);
+  const typeMatches = schema.type === "integer"
+    ? actualType === "number" && Number.isInteger(value)
+    : !schema.type || actualType === schema.type;
+  if (!typeMatches) {
+    return `${path} must be ${schema.type}; received ${valueType(value)}.`;
+  }
+
+  if ((schema.type === "number" || schema.type === "integer") && !Number.isFinite(value)) {
+    return `${path} must be a finite number.`;
+  }
+
+  if ((schema.type === "number" || schema.type === "integer") && Number.isFinite(schema.minimum) && value < schema.minimum) {
+    return `${path} must be at least ${schema.minimum}.`;
+  }
+
+  if ((schema.type === "number" || schema.type === "integer") && Number.isFinite(schema.maximum) && value > schema.maximum) {
+    return `${path} must be at most ${schema.maximum}.`;
+  }
+
+  if (Array.isArray(schema.enum) && !schema.enum.includes(value)) {
+    return `${path} must be one of ${schema.enum.map((entry) => JSON.stringify(entry)).join(", ")}.`;
+  }
+
+  if (schema.type === "string" && Number.isFinite(schema.minLength) && value.length < schema.minLength) {
+    return `${path} must contain at least ${schema.minLength} character${schema.minLength === 1 ? "" : "s"}.`;
+  }
+
+  if (schema.type === "array") {
+    if (Number.isFinite(schema.minItems) && value.length < schema.minItems) {
+      return `${path} must contain at least ${schema.minItems} item${schema.minItems === 1 ? "" : "s"}.`;
+    }
+    if (Number.isFinite(schema.maxItems) && value.length > schema.maxItems) {
+      return `${path} must contain at most ${schema.maxItems} items.`;
+    }
+
+    for (let index = 0; index < value.length; index += 1) {
+      const error = validateAgainstSchema(schema.items ?? {}, value[index], `${path}[${index}]`);
+      if (error) return error;
+    }
+  }
+
+  if (schema.type === "object") {
+    const properties = schema.properties ?? {};
+    const propertyCount = Object.keys(value).length;
+    if (Number.isFinite(schema.minProperties) && propertyCount < schema.minProperties) {
+      return `${path} must contain at least ${schema.minProperties} propert${schema.minProperties === 1 ? "y" : "ies"}.`;
+    }
+    if (Number.isFinite(schema.maxProperties) && propertyCount > schema.maxProperties) {
+      return `${path} must contain at most ${schema.maxProperties} properties.`;
+    }
+
+    for (const key of schema.required ?? []) {
+      if (!Object.prototype.hasOwnProperty.call(value, key)) {
+        return `${propertyPath(path, key)} is required.`;
+      }
+    }
+
+    for (const [key, entry] of Object.entries(value)) {
+      const childSchema = properties[key];
+      if (!childSchema) {
+        if (schema.additionalProperties === false) {
+          return `${propertyPath(path, key)} is not allowed.`;
+        }
+        if (schema.additionalProperties && typeof schema.additionalProperties === "object") {
+          const error = validateAgainstSchema(schema.additionalProperties, entry, propertyPath(path, key));
+          if (error) return error;
+        }
+        continue;
+      }
+
+      const error = validateAgainstSchema(childSchema, entry, propertyPath(path, key));
+      if (error) return error;
+    }
+  }
+
+  return "";
+};
+
+const validateDistinctChoices = (choices, path) => {
+  const normalized = choices.map((choice) => choice.trim().toLocaleLowerCase());
+  const blankIndex = normalized.findIndex((choice) => !choice);
+  if (blankIndex >= 0) return `${path}[${blankIndex}] must not be blank.`;
+  if (new Set(normalized).size !== normalized.length) return `${path} must contain distinct choices.`;
+  return "";
+};
+
+const findBlankString = (value, path = "$") => {
+  if (typeof value === "string") return value.trim() ? "" : `${path} must not be blank.`;
+  if (Array.isArray(value)) {
+    for (let index = 0; index < value.length; index += 1) {
+      const error = findBlankString(value[index], `${path}[${index}]`);
+      if (error) return error;
+    }
+  } else if (value && typeof value === "object") {
+    for (const [key, entry] of Object.entries(value)) {
+      const error = findBlankString(entry, propertyPath(path, key));
+      if (error) return error;
+    }
+  }
+  return "";
+};
+
+// --- Lenient payload shapes (ported from the abdulrahman-2005 fork) ----------
+// Local and gateway models answer a jump in shapes the schema never asked for:
+// the result wrapped in an envelope, a singular "event", snake_case or synonym
+// keys, impacts doubled inside an "impacts"/"effects" wrapper, marker builds
+// written flat with latitude/longitude. One rejected key fails the WHOLE
+// payload and costs the turn, so the shapes are rewritten to the canonical
+// ones before validation. Nothing is ever invented: an answer without events
+// stays without events and fails validation as it should.
+
+const isPlainRecord = (value) => Boolean(value && typeof value === "object" && !Array.isArray(value));
+
+const firstDefinedKey = (target, keys) => {
+  if (!isPlainRecord(target) || !Array.isArray(keys)) return undefined;
+  for (const key of keys) {
+    if (target[key] !== undefined) return target[key];
+  }
+  return undefined;
+};
+
+const coordinateNumber = (value) => {
+  if (typeof value === "number") return value;
+  if (typeof value !== "string") return value;
+  const normalized = value.trim().replace(",", ".").replace(/[°º]\s*[NSEW]?$/i, "");
+  const parsed = Number(normalized);
+  return Number.isFinite(parsed) ? parsed : value;
+};
+
+const normalizeMarkerOperationShape = (entry) => {
+  if (!isPlainRecord(entry)) return entry;
+  const rawOp = String(entry.op ?? entry.action ?? "").trim().toLowerCase();
+  const op = rawOp === "found" || rawOp === "create" || rawOp === "add"
+    ? "build"
+    : rawOp === "destroy" || rawOp === "delete"
+      ? "remove"
+      : rawOp;
+
+  if (op === "build" || (!op && isPlainRecord(entry.marker))) {
+    const source = isPlainRecord(entry.marker) ? entry.marker : entry;
+    // Where it goes: in words (`at`, or the words a model reaches for instead),
+    // or as coordinates. A coordinate that was never given is left OUT rather
+    // than written as undefined — the schema reads an undefined `lng` as "not a
+    // number" and would fail the op, and a build placed in words has none.
+    const where = firstDefinedKey(source, ["at", "place", "where", "location"]);
+    const lng = coordinateNumber(firstDefinedKey(source, ["lng", "lon", "longitude"]));
+    const lat = coordinateNumber(firstDefinedKey(source, ["lat", "latitude"]));
+    const marker = {
+      ...(firstDefinedKey(source, ["id", "markerId"]) ? { id: firstDefinedKey(source, ["id", "markerId"]) } : {}),
+      name: firstDefinedKey(source, ["name", "title"]),
+      kind: firstDefinedKey(source, ["kind", "type"]) || "landmark",
+      ...(firstDefinedKey(source, ["ownerCode", "owner", "code"]) !== undefined
+        ? { ownerCode: firstDefinedKey(source, ["ownerCode", "owner", "code"]) }
+        : {}),
+      ...(typeof where === "string" && where.trim() ? { at: where } : {}),
+      ...(lng !== undefined ? { lng } : {}),
+      ...(lat !== undefined ? { lat } : {}),
+      ...(firstDefinedKey(source, ["note", "description"]) !== undefined
+        ? { note: firstDefinedKey(source, ["note", "description"]) }
+        : entry.note !== undefined ? { note: entry.note } : {}),
+      ...(firstDefinedKey(source, ["foundedAt", "date"]) !== undefined
+        ? { foundedAt: firstDefinedKey(source, ["foundedAt", "date"]) }
+        : {}),
+    };
+    return { op: "build", marker };
+  }
+
+  if (op === "remove") {
+    const source = isPlainRecord(entry.marker) ? entry.marker : entry;
+    return {
+      op,
+      ...(firstDefinedKey(source, ["id", "markerId"]) ? { markerId: firstDefinedKey(source, ["id", "markerId"]) } : {}),
+      ...(firstDefinedKey(source, ["name", "title"]) ? { name: firstDefinedKey(source, ["name", "title"]) } : {}),
+      ...(entry.note !== undefined ? { note: entry.note } : {}),
+    };
+  }
+
+  if (op === "rename") {
+    const source = isPlainRecord(entry.marker) ? entry.marker : entry;
+    return {
+      op,
+      ...(firstDefinedKey(source, ["id", "markerId"]) ? { markerId: firstDefinedKey(source, ["id", "markerId"]) } : {}),
+      ...(firstDefinedKey(source, ["name", "from", "oldName"]) ? { name: firstDefinedKey(source, ["name", "from", "oldName"]) } : {}),
+      newName: firstDefinedKey(source, ["newName", "to"]),
+      ...(entry.note !== undefined ? { note: entry.note } : {}),
+    };
+  }
+
+  return { ...entry, ...(op ? { op } : {}) };
+};
+
+// A spawned unit's `status` is a four-word enum, and its `posture` an eight-word
+// one, and models mix them up: a field report's DeepSeek jump spawned a carrier
+// with status "holding" — a posture — and that one word failed the whole month
+// to the canned fallback. A posture word written as a status moves across (when
+// no posture was given); any other unknown status is dropped, since the field is
+// optional and the engine assigns one anyway.
+const UNIT_STATUSES = new Set(unitSchema.properties.status.enum);
+const UNIT_POSTURES = new Set(unitSchema.properties.posture.enum);
+
+// A posture said in other words reads as the posture it means. The GM, whose
+// events are JSON text and never see the enum, started a war with "offensive"
+// (2026-10-28) and the whole preview was refused for that one word. A word that
+// is none of these is left for the schema to name.
+const UNIT_POSTURE_SYNONYMS = new Map([
+  ...["offensive", "offense", "attack", "attacking", "assault", "advance", "advancing", "counteroffensive", "counter-offensive"].map((word) => [word, "assaulting"]),
+  ...["defensive", "defense", "defence", "defending", "defend", "hold", "holding position", "dug in", "entrenched"].map((word) => [word, "holding"]),
+  ...["mass", "massed", "staging", "concentrating", "mobilizing", "mobilising"].map((word) => [word, "massing"]),
+  ...["patrolling", "patrols", "on patrol"].map((word) => [word, "patrol"]),
+  ...["moving", "in transit", "en route", "redeploying", "deploying"].map((word) => [word, "transit"]),
+  ...["exercises", "on exercise", "drill", "drills", "training"].map((word) => [word, "exercise"]),
+  ...["blockading"].map((word) => [word, "blockade"]),
+  ...["withdraw", "withdrawal", "retreat", "retreating", "falling back"].map((word) => [word, "withdrawing"]),
+]);
+const canonicalPosture = (value) => {
+  if (typeof value !== "string") return value;
+  const word = value.trim().toLowerCase();
+  if (UNIT_POSTURES.has(word)) return word;
+  return UNIT_POSTURE_SYNONYMS.get(word) ?? value;
+};
+
+const normalizeUnitOperationShape = (entry) => {
+  if (!isPlainRecord(entry)) return entry;
+  let next = entry;
+  // A move carries its posture beside the unit's name; a spawn inside the unit.
+  if (next.posture !== undefined && canonicalPosture(next.posture) !== next.posture) next = { ...next, posture: canonicalPosture(next.posture) };
+  if (!isPlainRecord(next.unit)) return next;
+  if (next.unit.posture !== undefined && canonicalPosture(next.unit.posture) !== next.unit.posture) {
+    next = { ...next, unit: { ...next.unit, posture: canonicalPosture(next.unit.posture) } };
+  }
+  if (next.unit.status === undefined) return next;
+  const status = String(next.unit.status ?? "").trim().toLowerCase();
+  if (UNIT_STATUSES.has(status)) return { ...next, unit: { ...next.unit, status } };
+  const { status: _status, ...unit } = next.unit;
+  if (UNIT_POSTURES.has(status) && unit.posture === undefined) unit.posture = status;
+  return { ...next, unit };
+};
+
+// A chat's countries are names. A model working from an older prompt copy (or
+// the one older schema) writes {"name": "France"} or {"code": "France"}; both
+// read as "France". Anything else in the entry is left as it is.
+const normalizeChatShape = (entry) => {
+  if (!isPlainRecord(entry) || !Array.isArray(entry.countries)) return entry;
+  const countries = entry.countries
+    .map((country) => (isPlainRecord(country) ? String(country.name ?? country.code ?? "").trim() : country))
+    .filter((country) => typeof country !== "string" || country);
+  return { ...entry, countries };
+};
+const normalizeChatList = (value) => (Array.isArray(value) ? value.map(normalizeChatShape) : value);
+
+const PAYLOAD_IMPACT_ARRAYS = [
+  "actionIds",
+  "createdChats",
+  "polityChanges",
+  "politicalActorOps",
+  "regionTransfers",
+  "regionControlOps",
+  "regionClaims",
+  "strikes",
+  "groupOps",
+  "unitOps",
+  "markerOps",
+  "projectOps",
+];
+
+const flattenImpactWrappers = (value) => {
+  let impacts = { ...value };
+  for (let depth = 0; depth < 4; depth += 1) {
+    const nested = [impacts.impacts, impacts.effects, impacts.changes].find(isPlainRecord);
+    delete impacts.impacts;
+    delete impacts.effects;
+    delete impacts.changes;
+    if (!nested) break;
+
+    const merged = { ...nested, ...impacts };
+    for (const field of PAYLOAD_IMPACT_ARRAYS) {
+      const nestedItems = Array.isArray(nested[field]) ? nested[field] : [];
+      const outerItems = Array.isArray(impacts[field]) ? impacts[field] : [];
+      if (nestedItems.length || outerItems.length) merged[field] = [...nestedItems, ...outerItems];
+    }
+    impacts = merged;
+  }
+  return impacts;
+};
+
+const normalizeEventShape = (entry) => {
+  if (!isPlainRecord(entry)) return entry;
+  const event = { ...entry };
+  const aliases = {
+    date: ["occurredAt", "eventDate", "when"],
+    title: ["headline", "name"],
+    description: ["details", "narrative", "summary"],
+    impacts: ["effects", "changes"],
+  };
+  for (const [field, fieldAliases] of Object.entries(aliases)) {
+    const aliasValue = firstDefinedKey(event, fieldAliases);
+    if (event[field] === undefined && aliasValue !== undefined) event[field] = aliasValue;
+    for (const alias of fieldAliases) delete event[alias];
+  }
+
+  const presentation = normalizeEventPresentation({ description: event.description, quote: event.quote });
+  if (event.description !== undefined || presentation.description) event.description = presentation.description;
+  if (presentation.quote) event.quote = presentation.quote;
+  else delete event.quote;
+
+  if (isPlainRecord(event.impacts)) {
+    const impacts = flattenImpactWrappers(event.impacts);
+    const impactAliases = {
+      regionTransfers: ["transfers", "territoryChanges"],
+      regionControlOps: ["controlOps", "controlChanges"],
+      regionClaims: ["claims"],
+      strikes: ["strikeOps", "missileStrikes"],
+      groupOps: ["groups", "groupOperations"],
+      polityChanges: ["polities", "countryChanges"],
+      unitOps: ["units", "unitOperations"],
+      markerOps: ["markers", "markerOperations"],
+      spyOps: ["spies", "spyOperations", "espionageOps", "agentOps"],
+      createdChats: ["chats", "diplomaticChats"],
+      projectOps: ["projects", "projectOperations"],
+    };
+    for (const [field, fieldAliases] of Object.entries(impactAliases)) {
+      const aliasValue = firstDefinedKey(impacts, fieldAliases);
+      if (impacts[field] === undefined && aliasValue !== undefined) impacts[field] = aliasValue;
+      for (const alias of fieldAliases) delete impacts[alias];
+    }
+    if (Array.isArray(impacts.markerOps)) {
+      impacts.markerOps = impacts.markerOps.map(normalizeMarkerOperationShape);
+    }
+    if (Array.isArray(impacts.unitOps)) {
+      impacts.unitOps = impacts.unitOps.map(normalizeUnitOperationShape);
+    }
+    if (Array.isArray(impacts.createdChats)) impacts.createdChats = normalizeChatList(impacts.createdChats);
+    // The Politics tab's party ops are the Political World's ops now (politicalActorOps): an answer written before,
+    // a held turn's, is not refused for them.
+    delete impacts.partyOps;
+    event.impacts = impacts;
+  }
+  return event;
+};
+
+// The between-rounds pulse. `chat` is an object or null, and some models say
+// "nobody writes" in words instead — "Quiet pulse — submitting no contact." — which
+// failed both attempts of the pulse on nothing but the spelling of silence. A
+// sentence there is never a usable note (it has no speaker and no countries), so
+// it reads as the null it means.
+const normalizeIdleDiplomacyShape = (value) => {
+  if (!isPlainRecord(value)) return value;
+  const candidate = { ...value };
+  if (typeof candidate.chat === "string") candidate.chat = null;
+  if (isPlainRecord(candidate.chat)) candidate.chat = normalizeChatShape(candidate.chat);
+  if (candidate.chatInstitutionId === undefined && candidate.institutionId !== undefined) candidate.chatInstitutionId = candidate.institutionId;
+  if (candidate.chatInstitutionId === null) candidate.chatInstitutionId = "";
+  delete candidate.institutionId;
+  if (Array.isArray(candidate.unitOps)) candidate.unitOps = candidate.unitOps.map(normalizeUnitOperationShape);
+  return candidate;
+};
+
+// The board prompt lists every running effort as `Operation "Name" [id proj-1]`,
+// and a model reads that label as the field's name: a field report's DeepSeek
+// wrote `"id"` instead of `projectId`, which held the whole turn. The reducer has
+// always read `projectId || id` (gameState.js normalizeProjectOp); only the
+// schema refused it.
+const normalizeProjectsShape = (value) => {
+  if (!isPlainRecord(value) || !Array.isArray(value.projectOps)) return value;
+  return {
+    ...value,
+    projectOps: value.projectOps.map((entry) => {
+      if (!isPlainRecord(entry) || entry.id === undefined) return entry;
+      const { id, ...op } = entry;
+      return op.projectId === undefined ? { ...op, projectId: id } : op;
+    }),
+  };
+};
+
+// The stat sheet's version field is the runtime's to fill ("the runtime fills
+// this when omitted", says its description) — so a missing, null or zero value
+// from the model is filled here, before the schema sees it, rather than
+// costing the sheet its attempt.
+
+// Raw-JSON chat turns (used by lifecycle negotiations) do not receive Gemini's
+// submit_chat_actions function declaration, so providers sometimes answer in a
+// natural dialogue shape and/or return lifecycleResponsesJson as a real array.
+// Normalize those transport aliases before CHAT_ACTIONS_SCHEMA validation. The
+// canonical task schema stays unchanged for function-calling providers.
+const normalizeChatActionsShape = (value) => {
+  // Institution Council turns use raw JSON transport for Gemini. In live play it
+  // has returned the action array directly and used conversational aliases such
+  // as `speak`, `polity` and `vote`. Canonicalize those transport spellings
+  // before CHAT_ACTIONS_SCHEMA sees them; native chat/institution validators still
+  // decide whether the resulting action is legal.
+  const source = Array.isArray(value) ? { actions: value } : value;
+  if (!isPlainRecord(source)) return value;
+  const candidate = { ...source };
+
+  const normalizeAction = (entry) => {
+    if (!isPlainRecord(entry)) return entry;
+    const action = { ...entry };
+    const rawType = action.type ?? action.action ?? action.op;
+    const foldedType = String(rawType ?? "").trim().toLowerCase().replace(/[\s-]+/g, "_");
+    const type = ({ speak: "send_message", say: "send_message", message: "send_message" })[foldedType] || foldedType;
+    const speaker = action.actorName ?? action.actor ?? action.speaker ?? action.polity;
+    const text = action.content ?? action.text ?? action.message;
+    if (action.actorName === undefined && speaker !== undefined) action.actorName = speaker;
+    if (type) action.type = type;
+    if (!action.type && speaker !== undefined && text !== undefined) action.type = "send_message";
+    const canonicalType = String(action.type ?? "").trim().toLowerCase().replace(/[\s-]+/g, "_");
+    if (action.content === undefined && text !== undefined && canonicalType === "send_message") action.content = text;
+    if (canonicalType === "institution_vote" && action.voteChoice === undefined) {
+      action.voteChoice = action.vote ?? action.choice ?? action.optionRef;
+    }
+    delete action.action;
+    delete action.op;
+    delete action.actor;
+    delete action.speaker;
+    delete action.polity;
+    delete action.text;
+    delete action.message;
+    delete action.recipient;
+    delete action.vote;
+    delete action.choice;
+    // Institution identity comes from the canonical Council thread. A model may
+    // echo it in raw JSON, but it must not be able to redirect formal authority.
+    if (canonicalType.startsWith("institution_")) delete action.institutionId;
+    return action;
+  };
+
+  if (!Array.isArray(candidate.actions) && Array.isArray(candidate.dialogue)) {
+    candidate.actions = candidate.dialogue.map(normalizeAction);
+  } else if (Array.isArray(candidate.actions)) {
+    candidate.actions = candidate.actions.map(normalizeAction);
+  }
+  if (!Array.isArray(candidate.actions)) candidate.actions = [];
+  delete candidate.dialogue;
+
+  const lifecycleAlias = candidate.lifecycleResponsesJson ?? candidate.lifecycleResponses;
+  if (Array.isArray(lifecycleAlias)) candidate.lifecycleResponsesJson = JSON.stringify(lifecycleAlias);
+  else if (candidate.lifecycleResponsesJson === undefined && typeof lifecycleAlias === "string") candidate.lifecycleResponsesJson = lifecycleAlias;
+  delete candidate.lifecycleResponses;
+  // Decisions on peace written as a list rather than lines are the same lines.
+  if (Array.isArray(candidate.peaceAnswers)) candidate.peaceAnswers = candidate.peaceAnswers.map((line) => String(line ?? "").trim()).filter(Boolean).join("\n");
+
+  return candidate;
+};
+// A feed written a little differently is still a feed. The usual variations —
+// the list under another name or bare, a post's fields under the names a real
+// feed uses, a count as text, a field the schema does not have — are rewritten
+// to the schema's shape here, so none of them costs the player a second request
+// or a post. What the phone shows is cleaned again by runtime/placeFeed.js.
+const PLACE_FEED_POST_FIELDS = Object.freeze({
+  author: ["author", "name", "displayName", "display_name", "user"],
+  handle: ["handle", "username", "userName", "account", "screenName"],
+  about: ["about", "bio", "profile", "description"],
+  text: ["text", "content", "body", "message", "post"],
+});
+const PLACE_FEED_POST_COUNTS = Object.freeze({
+  minutesAgo: ["minutesAgo", "minutes_ago", "minutes"],
+  likes: ["likes", "likeCount", "hearts"],
+  reposts: ["reposts", "shares", "retweets", "repostCount"],
+  replies: ["replies", "comments", "replyCount"],
+});
+const placeFeedCount = (value) => {
+  const number = typeof value === "string" ? Number(value.replace(/[\s,]/g, "")) : Number(value);
+  return Number.isFinite(number) && number > 0 ? Math.round(number) : 0;
+};
+const normalizePlaceFeedPostShape = (value) => {
+  if (!isPlainRecord(value)) return value;
+  const post = {};
+  for (const [field, names] of Object.entries(PLACE_FEED_POST_FIELDS)) {
+    const found = firstDefinedKey(value, names);
+    if (found !== undefined && found !== null) post[field] = String(found).trim();
+  }
+  if (typeof post.handle === "string") post.handle = post.handle.replace(/^@+/, "");
+  for (const [field, names] of Object.entries(PLACE_FEED_POST_COUNTS)) {
+    const found = firstDefinedKey(value, names);
+    if (found !== undefined && found !== null) post[field] = placeFeedCount(found);
+  }
+  if (post.minutesAgo === undefined && value.hoursAgo !== undefined) post.minutesAgo = placeFeedCount(Number(value.hoursAgo) * 60);
+  const filler = firstDefinedKey(value, ["filler", "offTopic", "off_topic"]);
+  if (filler !== undefined) post.filler = filler === true || String(filler).trim().toLowerCase() === "true";
+  return post;
+};
+const normalizePlaceFeedShape = (value) => {
+  let source = value;
+  if (isPlainRecord(value)) {
+    for (const wrapper of ["result", "output", "payload", "data", "feed"]) {
+      if (isPlainRecord(value[wrapper]) && firstDefinedKey(value[wrapper], ["posts", "feed", "tweets"]) !== undefined) {
+        source = value[wrapper];
+        break;
+      }
+    }
+  }
+  const list = Array.isArray(source) ? source : firstDefinedKey(source, ["posts", "feed", "tweets", "items"]);
+  if (!Array.isArray(list)) return value;
+  const trends = isPlainRecord(source) ? firstDefinedKey(source, ["trends", "trending", "topics"]) : undefined;
+  return {
+    posts: list.map(normalizePlaceFeedPostShape),
+    ...(Array.isArray(trends)
+      ? { trends: trends.map((entry) => String(entry ?? "").trim()).filter(Boolean).slice(0, PLACE_FEED_MAX_TRENDS) }
+      : {}),
+  };
+};
+
+const normalizeCountryStatSheetShape = (value) => {
+  if (!isPlainRecord(value)) return value;
+  const version = Number(value.statsSchemaVersion);
+  if (Number.isInteger(version) && version >= 1) return value;
+  return { ...value, statsSchemaVersion: 1 };
+};
+
+// Round-Zero semantic facts are already expressed in the compiler contract.
+// Do not adapt lifecycle verbs, invent padding, or otherwise normalize meaning
+// before the native compiler sees it. Legacy lifecycle-shaped answers remain
+// visible to schema validation and are rejected rather than silently migrated.
+const normalizePregameHistoryShape = (value) => {
+  if (!isPlainRecord(value) || !Array.isArray(value.canonicalUpdates)) return value;
+  let changed = false;
+  const canonicalUpdates = value.canonicalUpdates.map((fact) => {
+    if (!isPlainRecord(fact)) return fact;
+    let next = fact;
+    // These fields are semantically lists. A provider occasionally emits the
+    // unambiguous singleton spelling (sideA: "Alpha") even though the tool
+    // schema says array. Canonicalize only that lossless representation here;
+    // never split delimited text or infer additional actors.
+    for (const field of ["sourceEventRefs", "sideA", "sideB", "parties", "participants"]) {
+      if (typeof next[field] !== "string" || !next[field].trim()) continue;
+      if (next === fact) next = { ...fact };
+      next[field] = [next[field].trim()];
+      changed = true;
+    }
+    return next;
+  });
+  return changed ? { ...value, canonicalUpdates } : value;
+};
+
+// Corrective retries may freeze independently valid historical cards even when
+// the overall Round-Zero answer fails schema validation in canonical state. Do
+// not freeze canonicalUpdates here: shape-valid canonical facts still require
+// domain/identity validation before they are safe to preserve across a retry.
+// CP2's compiler will own that stronger guarantee at the cutover boundary.
+export const extractPregameHistoryStableRetrySections = (value, { includeCanonical = false } = {}) => {
+  if (!isPlainRecord(value)) return {};
+  const sections = {};
+  if (Array.isArray(value.events)) {
+    const error = validateAgainstSchema(PREGAME_HISTORY_SCHEMA.properties.events, value.events, "$.events");
+    if (!error) sections.events = value.events.map(clonePregameTransportEntry);
+  }
+  if (includeCanonical && Array.isArray(value.canonicalUpdates)) {
+    const error = validateAgainstSchema(
+      PREGAME_HISTORY_SCHEMA.properties.canonicalUpdates,
+      value.canonicalUpdates,
+      "$.canonicalUpdates",
+    );
+    if (!error) sections.canonicalUpdates = value.canonicalUpdates.map(clonePregameTransportEntry);
+  }
+  const summary = String(value.summary ?? "").trim();
+  if (summary) sections.summary = summary;
+  return sections;
+};
+
+// An event as a model writes one, told from any other object by its headline
+// and one of the two things every event has beside it.
+const looksLikeBareEvent = (entry) => isPlainRecord(entry)
+  && [entry.title, entry.headline].some((text) => typeof text === "string" && text.trim())
+  && [entry.description, entry.summary, entry.date].some((text) => typeof text === "string" && text.trim());
+
+export const normalizeGameplayPayload = (taskKey, value) => {
+  if (taskKey === "chatActions") return normalizeChatActionsShape(value);
+  if (taskKey === "pregameHistory") return normalizePregameHistoryShape(value);
+  if (taskKey === "idleDiplomacy") return normalizeIdleDiplomacyShape(value);
+  if (taskKey === "projects") return normalizeProjectsShape(value);
+  if (taskKey === "placeFeed") return normalizePlaceFeedShape(value);
+  // The posts bare, or under the skip's own name, are still the posts.
+  if (taskKey === "rostraFeed") {
+    if (Array.isArray(value)) return { posts: value };
+    if (isPlainRecord(value) && !Array.isArray(value.posts) && Array.isArray(value.socialPosts)) return { posts: value.socialPosts };
+    return value;
+  }
+  if (taskKey === "countryStatSheet") return normalizeCountryStatSheetShape(value);
+  if (taskKey !== "jumpForward" && taskKey !== "autoJumpForward") return value;
+  // A bare list of events where the contract wants { events: [...] }: the
+  // events, with the fields beside them empty. A player's log (2026-10-12) has
+  // a skip sent back for "an array instead of an object", and the second
+  // request it cost came back worse. The stop date is the last event's until
+  // the skip's own check sets it to the date that was asked for.
+  if (Array.isArray(value) && value.length > 0 && value.every(looksLikeBareEvent)) {
+    const lastDate = [...value].reverse().map((entry) => entry.date).find((date) => typeof date === "string" && date.trim()) ?? "";
+    value = { events: value, stopDate: lastDate, summary: "" };
+  }
+  if (!isPlainRecord(value)) return value;
+
+  let source = value;
+  for (const wrapper of ["result", "output", "payload", "data"]) {
+    const nested = value[wrapper];
+    if (isPlainRecord(nested) && ["events", "event", "timeline", "stopDate", "stop_date"].some((key) => nested[key] !== undefined)) {
+      source = nested;
+      break;
+    }
+  }
+
+  const candidate = { ...source };
+  const eventAlias = firstDefinedKey(candidate, ["timeline", "newEvents", "generatedEvents"]);
+  if (!Array.isArray(candidate.events) && Array.isArray(eventAlias)) candidate.events = eventAlias;
+  if (!Array.isArray(candidate.events) && isPlainRecord(candidate.event)) candidate.events = [candidate.event];
+  delete candidate.event;
+  delete candidate.timeline;
+  delete candidate.newEvents;
+  delete candidate.generatedEvents;
+  // A time skip no longer writes a scene: a scene is played only from an
+  // interactive event a skip offers (runtime/interactiveOffer.js), and the jump
+  // schema has no `catalyst`, the field skips used to fill. A model still
+  // answering in that shape — an edited prompt passage, a habit — has the field
+  // dropped here rather than costing the turn a retry over something nothing
+  // reads.
+  delete candidate.catalyst;
+
+  const stopDateAlias = firstDefinedKey(candidate, ["stop_date", "endDate", "targetDate"]);
+  const summaryAlias = firstDefinedKey(candidate, ["overview", "periodSummary"]);
+  const clearActionsAlias = firstDefinedKey(candidate, ["clear_actions", "actionsResolved"]);
+  if (candidate.stopDate === undefined && stopDateAlias !== undefined) candidate.stopDate = stopDateAlias;
+  if (candidate.summary === undefined && summaryAlias !== undefined) candidate.summary = summaryAlias;
+  if (candidate.clearActions === undefined && clearActionsAlias !== undefined) candidate.clearActions = clearActionsAlias;
+  delete candidate.stop_date;
+  delete candidate.endDate;
+  delete candidate.targetDate;
+  delete candidate.overview;
+  delete candidate.periodSummary;
+  delete candidate.clear_actions;
+  delete candidate.actionsResolved;
+
+  if (Array.isArray(candidate.events)) candidate.events = candidate.events.map(normalizeEventShape);
+  if (Array.isArray(candidate.diplomaticOutreach)) candidate.diplomaticOutreach = normalizeChatList(candidate.diplomaticOutreach);
+  // A letter offering peace is the skip's own outreach (peacePrompt.js). One
+  // written into an event's createdChats instead is moved there, with the event
+  // it belongs to, rather than costing the turn a retry.
+  if (Array.isArray(candidate.events)) {
+    const letters = [];
+    candidate.events = candidate.events.map((event) => {
+      const chats = event?.impacts?.createdChats;
+      if (!Array.isArray(chats) || !chats.some((chat) => isPlainRecord(chat?.peaceOffer))) return event;
+      letters.push(...chats.filter((chat) => isPlainRecord(chat?.peaceOffer)).map((chat) => ({ ...chat, ...(typeof event.id === "string" && event.id ? { linkedEventId: event.id } : {}) })));
+      return { ...event, impacts: { ...event.impacts, createdChats: chats.filter((chat) => !isPlainRecord(chat?.peaceOffer)) } };
+    });
+    if (letters.length) candidate.diplomaticOutreach = [...(Array.isArray(candidate.diplomaticOutreach) ? candidate.diplomaticOutreach : []), ...normalizeChatList(letters)];
+  }
+  return candidate;
+};
+
+export const validateGameplayPayload = (taskKey, value) => {
+  const schema = GAMEPLAY_SCHEMAS[taskKey];
+  if (!schema) {
+    return {
+      valid: false,
+      error: `Unknown gameplay task key: ${String(taskKey)}.`,
+    };
+  }
+
+  const error = validateAgainstSchema(schema, value, "$");
+  if (error) {
+    return { valid: false, error };
+  }
+
+  if (taskKey === "jumpForward" || taskKey === "autoJumpForward") {
+    if (!value.stopDate.trim()) {
+      return { valid: false, error: "$.stopDate must not be empty." };
+    }
+    for (let index = 0; index < value.events.length; index += 1) {
+      const event = value.events[index];
+      for (const field of ["date", "title", "description"]) {
+        if (!event[field].trim()) {
+          return { valid: false, error: `$.events[${index}].${field} must not be empty.` };
+        }
+      }
+    }
+    const hasEvents = value.events.length > 0;
+    const hasSummary = value.summary.trim().length > 0;
+    if (!hasEvents && !hasSummary) {
+      return {
+        valid: false,
+        error: "Jump payload must contain at least one event or a nonempty summary.",
+      };
+    }
+  }
+
+  if (taskKey === "pregameHistory") {
+    for (let index = 0; index < value.events.length; index += 1) {
+      const event = value.events[index];
+      for (const field of ["date", "title", "description"]) {
+        if (!event[field].trim()) {
+          return { valid: false, error: `$.events[${index}].${field} must not be empty.` };
+        }
+      }
+    }
+    if (!value.summary.trim()) {
+      return { valid: false, error: "$.summary must not be empty." };
+    }
+  }
+
+  const requiredTextByTask = {
+    descriptionToAction: ["title", "text", "kind"],
+    eventConsolidator: ["summary"],
+    interactiveCreation: ["title", "premise", "opening"],
+    interactiveExecutor: ["summary"],
+    interactiveSummary: ["title", "description", "importance"],
+    gameMaster: ["summary"],
+  };
+  for (const field of requiredTextByTask[taskKey] ?? []) {
+    if (!value[field].trim()) {
+      return { valid: false, error: `$.${field} must not be empty.` };
+    }
+  }
+
+  if (taskKey === "interactiveCreation") {
+    const choiceError = validateDistinctChoices(value.choices, "$.choices");
+    if (choiceError) return { valid: false, error: choiceError };
+  }
+
+  if (taskKey === "interactiveExecutor") {
+    if (value.resolved && value.nextChoices.length !== 0) {
+      return { valid: false, error: "$.nextChoices must be empty when $.resolved is true." };
+    }
+    if (!value.resolved && value.nextChoices.length < 2) {
+      return { valid: false, error: "$.nextChoices must contain between 2 and 5 choices while unresolved." };
+    }
+    const choiceError = validateDistinctChoices(value.nextChoices, "$.nextChoices");
+    if (choiceError) return { valid: false, error: choiceError };
+  }
+
+  if (taskKey === "countryStatSheet") {
+    const blankError = findBlankString(value);
+    if (blankError) return { valid: false, error: blankError };
+    if (value.territorialComponents.length === 0 && value.territorialScope !== "nonterritorial") {
+      return { valid: false, error: "$.territorialComponents may be empty only when $.territorialScope is nonterritorial." };
+    }
+    const breakdown = value.gdpBreakdown;
+    if (breakdown.agriculture + breakdown.industry + breakdown.services !== 100) {
+      return { valid: false, error: "$.gdpBreakdown percentages must sum to 100." };
+    }
+    const names = new Set();
+    for (let index = 0; index < value.territorialComponents.length; index += 1) {
+      const key = value.territorialComponents[index].geography.trim().toLowerCase();
+      if (names.has(key)) {
+        return { valid: false, error: `$.territorialComponents[${index}].geography duplicates another component.` };
+      }
+      names.add(key);
+    }
+  }
+
+  if (taskKey === "actions") {
+    for (let topicIndex = 0; topicIndex < value.topics.length; topicIndex += 1) {
+      const topic = value.topics[topicIndex];
+      if (!topic.title.trim()) return { valid: false, error: `$.topics[${topicIndex}].title must not be empty.` };
+      for (let actionIndex = 0; actionIndex < topic.actions.length; actionIndex += 1) {
+        const action = topic.actions[actionIndex];
+        if (!action.title.trim() || !action.text.trim()) {
+          return { valid: false, error: `$.topics[${topicIndex}].actions[${actionIndex}] must have nonempty title and text.` };
+        }
+      }
+    }
+  }
+
+  return { valid: true, error: "" };
+};

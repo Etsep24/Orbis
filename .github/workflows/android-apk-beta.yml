@@ -1,0 +1,206 @@
+# Open Historia — Android APK beta build & release workflow © 2026 Nicholas Krol, AGPL-3.0-or-later (see LICENSE).
+name: Build Android APK (Beta)
+
+# Builds the Android app from the `beta` integration branch as a SECOND app,
+# "Open Historia Beta", and publishes it to the `android-beta` pre-release.
+#
+# It is android-apk.yml with the channel set to beta, and the channel is what
+# makes the beta a separate app, as the desktop beta is (desktop-beta.yml):
+#   * mobile/android/app/build.gradle, OH_ANDROID_CHANNEL=beta: its own
+#     application id (the stable id + ".beta"), so it installs BESIDE
+#     the stable app rather than over it and keeps its own saves; its own name
+#     and BETA icon.
+#   * VITE_APP_TRACK=beta: its update banner reads android-beta/latest.json
+#     (src/runtime/web/router.js), so it never offers a tester the stable build.
+# Nothing here touches the stable `android` release.
+# server/androidBetaPackaging.test.js holds these pieces together.
+#
+# Two ways to start it, the same two the desktop beta offers:
+#
+#   * Actions → Build Android APK (Beta) → Run workflow → `beta`. GitHub only
+#     lists a workflow_dispatch entry if the file is on the DEFAULT branch, so a
+#     copy of this file is kept on `main` to make the entry appear — the copy on
+#     the branch you select is the one that actually runs.
+#   * push a tag matching `android-beta-v*` at a commit on `beta`. A tag push runs
+#     the workflow file from the tagged tree.
+#
+# The tag pattern does not match the stable `android-v*` trigger in
+# android-apk.yml, and `android-beta` — the release tag itself — matches
+# neither, so creating it below cannot start another run.
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["android-beta-v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      # A dispatch run picks its own branch from a dropdown, and `main` is in that
+      # dropdown too — a run from there would package the released code, call it
+      # the beta and publish it. A tag run is exempt: its ref is the tag, and the
+      # tag pattern is what says which line it came from.
+      - name: Refuse to dispatch this from anything but beta
+        if: github.event_name == 'workflow_dispatch' && github.repository == 'Open-Historia/open-historia' && github.ref_name != 'beta'
+        run: |
+          echo "::error::Run this with 'Use workflow from: beta'. The stable app is Build Android APK, from main."
+          exit 1
+
+      - uses: actions/checkout@v5
+
+      # latest.json is the feed every app installed under the earlier id reads,
+      # forever: its update banner installs whatever APK it names. It used to
+      # name open-historia-beta.apk, which is now the app under its new id, a different
+      # app: offered as an update it would install beside the old one, without
+      # the player's games. So until a handover build has been published (and
+      # latest.json names it), a run without the handover variables stops here.
+      - name: Keep the earlier id's feed off the new app
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LEGACY_APP_ID: ${{ vars.ANDROID_LEGACY_APP_ID }}
+        run: |
+          if [ -n "$LEGACY_APP_ID" ]; then exit 0; fi
+          if gh release download android-beta --repo "${{ github.repository }}" -p latest.json -O feed-now.json 2>/dev/null \
+            && grep -q '/open-historia-beta.apk"' feed-now.json; then
+            echo "::error::android-beta/latest.json still offers open-historia-beta.apk to the apps installed under the earlier id. Set the repository variables ANDROID_LEGACY_APP_ID and ANDROID_LEGACY_HOST (docs/mobile.md) so this run publishes the handover build."
+            exit 1
+          fi
+
+      # The npm cache is keyed by package-lock.json alone, the same key the
+      # Tests and website workflows use, so it adds nothing to the cache storage.
+      - uses: actions/setup-node@v5
+        with:
+          cache: npm
+          node-version: 24
+
+      # Gradle's dependencies and wrapper, kept between builds by the Android
+      # project's build files instead of downloaded again every run.
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: gradle
+          cache-dependency-path: |
+            mobile/android/*.gradle*
+            mobile/android/app/*.gradle*
+            mobile/android/gradle/wrapper/gradle-wrapper.properties
+
+      # VITE_APP_BUILD is the number the update banner compares against
+      # latest.json; VITE_APP_TRACK=beta points the banner at the beta's own feed.
+      - name: Build the Android bundle
+        env:
+          VITE_APP_BUILD: ${{ github.run_number }}
+          VITE_APP_TRACK: beta
+        run: |
+          npm ci
+          npm run build:android
+
+      - name: Restore the map data
+        uses: actions/cache@v4
+        with:
+          path: map-cache
+          key: android-map-data-${{ hashFiles('scripts/map-assets.web.json') }}
+
+      - name: Build the APK
+        env:
+          # This workflow's own run numbers: the beta is its own app, and its
+          # versionCode only has to rise from one beta build to the next (the
+          # handover build's too, over the beta builds made under the earlier id).
+          OH_ANDROID_BUILD: ${{ github.run_number }}
+          OH_ANDROID_CHANNEL: beta
+          # One keystore across builds, or an APK cannot install over its
+          # predecessor (each fresh debug keystore is a different certificate).
+          # Without the secrets the build falls back to debug signing.
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          # The handover build (docs/mobile.md, "Moving to the new app id"): the
+          # same code under the application id and WebView address the app had
+          # until November 2026, for the phones that still have it installed.
+          # Both come from repository variables, so neither is in the repository;
+          # with both set, this run builds it after the app.
+          LEGACY_APP_ID: ${{ vars.ANDROID_LEGACY_APP_ID }}
+          LEGACY_HOST: ${{ vars.ANDROID_LEGACY_HOST }}
+        run: |
+          if [ -n "$LEGACY_APP_ID$LEGACY_HOST" ] && { [ -z "$LEGACY_APP_ID" ] || [ -z "$LEGACY_HOST" ]; }; then
+            echo "::error::The repository variables ANDROID_LEGACY_APP_ID and ANDROID_LEGACY_HOST go together: set both or neither."
+            exit 1
+          fi
+          cd mobile
+          npm ci
+          npm run map
+          npm run www
+          npx cap sync android
+          cd android
+          chmod +x gradlew
+          if [ -n "$ANDROID_KEYSTORE_B64" ]; then
+            echo "$ANDROID_KEYSTORE_B64" | base64 -d > app/release.keystore
+            export OH_ANDROID_KEYSTORE="$PWD/app/release.keystore"
+            TASK=assembleRelease
+            BUILT=app/build/outputs/apk/release/app-release.apk
+          else
+            echo "No ANDROID_KEYSTORE_B64 secret: debug-signed build (cannot upgrade in place over a build signed with another key)."
+            TASK=assembleDebug
+            BUILT=app/build/outputs/apk/debug/app-debug.apk
+          fi
+          ./gradlew "$TASK" --no-daemon
+          cp "$BUILT" ../../open-historia-beta.apk
+          if [ -n "$LEGACY_APP_ID" ]; then
+            # The same web bundle; the earlier id, and the earlier address the
+            # page opens at (that is where the WebView keeps its saves).
+            OH_ANDROID_LEGACY_APP_ID="$LEGACY_APP_ID" OH_ANDROID_LEGACY_HOST="$LEGACY_HOST" node ../scripts/legacy-config.mjs
+            OH_ANDROID_LEGACY_APP_ID="$LEGACY_APP_ID" ./gradlew "$TASK" --no-daemon
+            cp "$BUILT" ../../open-historia-beta-handover.apk
+            node ../scripts/legacy-config.mjs
+          fi
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: open-historia-beta.apk
+          path: |
+            open-historia-beta.apk
+            open-historia-beta-handover.apk
+          if-no-files-found: ignore
+
+      # update.json is what the beta's update banner reads; latest.json is the
+      # earlier id's feed, written only with the handover build. The asset name
+      # open-historia-beta.apk is contractual: update.json and the release notes
+      # link it by name.
+      - name: Publish to the "android-beta" pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cat > update.json <<EOF
+          {
+            "build": ${{ github.run_number }},
+            "apk": "https://github.com/${{ github.repository }}/releases/download/android-beta/open-historia-beta.apk",
+            "notes": "Beta build ${{ github.run_number }}: what is on the beta branch now, ahead of the stable app."
+          }
+          EOF
+          ASSETS="open-historia-beta.apk update.json"
+          if [ -f open-historia-beta-handover.apk ]; then
+            cat > latest.json <<EOF
+          {
+            "build": ${{ github.run_number }},
+            "apk": "https://github.com/${{ github.repository }}/releases/download/android-beta/open-historia-beta-handover.apk",
+            "notes": "One last update: it installs the new Open Historia Beta app beside this one and moves your games to it."
+          }
+          EOF
+            ASSETS="$ASSETS open-historia-beta-handover.apk latest.json"
+          fi
+          NOTES="Open Historia Beta for Android: the game as it is on the beta branch, ahead of the stable app and less tested. Download open-historia-beta.apk below and open it to install (allow installs from your browser when Android asks).
+
+          It is a separate app. It installs beside Open Historia rather than over it, with its own icon (the compass with a BETA banner) and its own saves: a game started in one does not appear in the other, though Export and Import carry games and scenarios across. It updates itself from this release and never offers you the stable build. Like the stable app, everything is on the device, and the community hub and your own AI provider are the only network use.
+
+          Already had Open Historia Beta on your phone? The app has a new Android id, so this one installs beside it instead of over it. The one you had updates itself one last time and then shows you the way across: tap Install the new app, then Move my games. Your games and settings come with you, and nothing in the old app is deleted. (open-historia-beta-handover.apk and latest.json are that last update; the old app downloads them itself.)
+
+          Build: ${{ github.run_number }}"
+          gh release create android-beta --title "Android app — Beta" --prerelease --notes "$NOTES" 2>/dev/null \
+            || gh release edit android-beta --prerelease --notes "$NOTES"
+          gh release upload android-beta $ASSETS --clobber

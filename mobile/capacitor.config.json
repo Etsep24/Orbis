@@ -1,0 +1,18 @@
+{
+  "appId": "io.github.arkniem.openhistoria",
+  "appName": "Open Historia",
+  "webDir": "www",
+  "server": {
+    "androidScheme": "http",
+    "hostname": "app.openhistoria",
+    "cleartext": true
+  },
+  "android": {
+    "adjustMarginsForEdgeToEdge": "auto"
+  },
+  "plugins": {
+    "CapacitorHttp": {
+      "enabled": false
+    }
+  }
+}

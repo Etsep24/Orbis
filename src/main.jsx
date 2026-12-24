@@ -1,0 +1,110 @@
+import { createRoot } from "react-dom/client";
+import { installUiTheme } from "./runtime/uiTheme.js";
+import { installAppHeight } from "./runtime/mobileUi.js";
+import { installScrollHoverFreeze } from "./runtime/scrollHoverFreeze.js";
+import { installNativeBackgroundPause } from "./runtime/native/backgroundPause.js";
+import { reportRendererRestart } from "./runtime/native/rendererRestart.js";
+import { isGenerating } from "./Game/AI/simulationStatus.js";
+import { startTranslator, translateNow } from "./runtime/translator.js";
+import { installNativeDialogTranslation } from "./runtime/nativeDialogs.js";
+import {
+    installDebugLogCapture,
+    logDebugEvent,
+    setDebugLogContext,
+    withConsoleCaptureMuted,
+} from "./runtime/debugLog.js";
+import { buildLabel } from "./runtime/buildLabel.js";
+import { countVisit } from "./runtime/visitCount.js";
+import { startMusic } from "./runtime/ambientMusic.js";
+// Registers the Logging file's settings snapshot (every setting's current value).
+import "./runtime/settingsLog.js";
+import App from "./App.jsx";
+import "maplibre-gl/dist/maplibre-gl.css";
+import "./styles.css";
+
+// The website and the local server (a normal browser tab that can be installed
+// as an app) register public/sw.js. The Android app does not: mobile/scripts/
+// stage-www.mjs leaves sw.js out of the APK as website-only, so registering it
+// there was a 404 and a "registration failed" line opening every phone's log.
+const registerServiceWorker = () => {
+    if (import.meta.env.VITE_OH_NATIVE) return;
+    if (!import.meta.env.DEV && "serviceWorker" in navigator) {
+        window.addEventListener("load", () => {
+            navigator.serviceWorker.register("/sw.js").catch((error) => {
+                console.warn("Service worker registration failed:", error);
+            });
+        });
+    }
+};
+
+const mount = () => {
+    // Before the first render: every panel sizes itself from the visible height
+    // (runtime/mobileUi.js), which on a phone is not 100vh.
+    installAppHeight();
+    installScrollHoverFreeze();
+    installUiTheme();
+    // MapLibre is configured by the map's own chunk as it loads
+    // (Game/Map/mapLibreSetup.js), so the library stays out of this one.
+    createRoot(document.getElementById("root"), {
+        // React console.errors every error a boundary catches, before the
+        // boundary's componentDidCatch runs. Still printed for a developer, but
+        // kept out of the diagnostics log: ErrorBoundary.jsx records the crash
+        // itself, and without this each one would read as two.
+        onCaughtError: (error) => withConsoleCaptureMuted(() => console.error(error)),
+    }).render(
+        <App />,
+    );
+    // Live-translates the UI when a non-English language is set in Settings.
+    startTranslator();
+    // The browser draws confirm() and alert() itself, where the translator above
+    // never looks: their messages are looked up in the same pack (nativeDialogs.js).
+    installNativeDialogTranslation(window, translateNow);
+    registerServiceWorker();
+    // Listen in kept the feeds it had shown in IndexedDB (oh-listen-in). Rostra,
+    // the social network, took its place on 2026-11-02 and nothing reads them now.
+    try {
+        globalThis.indexedDB?.deleteDatabase("oh-listen-in");
+    } catch {
+        // Storage refused: there is nothing kept to clear.
+    }
+    // The Android app rests in the background once nothing is being generated
+    // (runtime/native/backgroundPause.js).
+    if (import.meta.env.VITE_OH_NATIVE) installNativeBackgroundPause(isGenerating);
+    // After Android stopped the page's renderer and the app built the page again,
+    // the diagnostics log says so (runtime/native/rendererRestart.js).
+    if (import.meta.env.VITE_OH_NATIVE) void reportRendererRestart();
+};
+
+// Before anything else runs, so the diagnostics log in Settings covers the whole
+// session — including a failure during the web backend install below, which
+// happens before a single component mounts and used to be visible only in a
+// console the packaged app has no way to open.
+installDebugLogCapture();
+setDebugLogContext({
+    build: buildLabel(import.meta.env),
+    language: typeof navigator !== "undefined" ? navigator.language : "",
+});
+logDebugEvent("app", "Open Historia started.");
+
+// Counts the visit, and under which application (runtime/visitCount.js). Nothing
+// waits for it, and a development run counts nothing. The Android app loads no
+// analytics: asked here, so that its build carries none of the counter.
+if (!import.meta.env.VITE_OH_NATIVE) void countVisit({ env: import.meta.env });
+
+// The music (runtime/ambientMusic.js): it waits for the player's first click
+// or key press, and asks for a file only when it is about to play and only
+// while music is on. The game's screen tells it where the player is.
+startMusic({ env: import.meta.env });
+
+if (import.meta.env.VITE_OH_WEB) {
+    // Web build (the hosted website): install the IndexedDB-backed /api
+    // interceptor before anything makes a request, then mount. This whole
+    // branch — and the dynamically-imported web backend — is stripped from the
+    // local download, which keeps its trusted same-origin server unchanged.
+    import("./runtime/web/index.js")
+        .then(({ installWebBackend }) => installWebBackend())
+        .catch((error) => console.error("Web backend failed to install:", error))
+        .finally(mount);
+} else {
+    mount();
+}
