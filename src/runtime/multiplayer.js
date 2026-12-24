@@ -71,6 +71,9 @@ export const saveSession = (roomId, role) => {
     if (role) sessionStorage.setItem(ROLE_KEY, role);
     else sessionStorage.removeItem(ROLE_KEY);
   } catch { /* private mode */ }
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent("orbis:mp-session", { detail: { roomId: roomId || "", role: role || "" } }));
+  }
 };
 
 const roomPath = (roomId, sub = "") => `${DB_URL}/orbis_rooms/${encodeURIComponent(roomId)}${sub ? `/${sub}` : ""}.json`;

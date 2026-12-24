@@ -202,7 +202,7 @@ export const MultiplayerInvitePanel = ({ open, onClose, scenarioName = "", count
 
 export const MultiplayerOverlay = ({ countryName = "" }) => {
   const urlRoomId = useMemo(() => getRoomIdFromUrl(), []);
-  const saved = useMemo(() => getSavedSession(), []);
+  const [saved, setSaved] = useState(() => getSavedSession());
   const activeRoomId = urlRoomId || saved.roomId;
   const isGuestFromUrl = Boolean(urlRoomId) && saved.role !== "host";
 
@@ -218,8 +218,18 @@ export const MultiplayerOverlay = ({ countryName = "" }) => {
 
   useEffect(() => {
     const open = () => setInviteOpen(true);
+    const onSession = (e) => {
+      setSaved({
+        roomId: e?.detail?.roomId ?? getSavedSession().roomId,
+        role: e?.detail?.role ?? getSavedSession().role,
+      });
+    };
     window.addEventListener("orbis:open-invite", open);
-    return () => window.removeEventListener("orbis:open-invite", open);
+    window.addEventListener("orbis:mp-session", onSession);
+    return () => {
+      window.removeEventListener("orbis:open-invite", open);
+      window.removeEventListener("orbis:mp-session", onSession);
+    };
   }, []);
 
   useEffect(() => {
