@@ -14,6 +14,7 @@ import {
   subscribeRoom,
 } from "../../runtime/multiplayer.js";
 import { getRuntimeValue, primeRuntimeValue, subscribeRuntime } from "../../runtime/runtimeStore.js";
+import { activateGame, createGame, getLibraryState } from "../../runtime/library.js";
 import { enterGame } from "../../runtime/gameEntry.js";
 import { copyToClipboard } from "../../runtime/clipboard.js";
 
@@ -278,12 +279,31 @@ export const MultiplayerOverlay = ({ countryName = "" }) => {
     }
   }, [activeRoomId, saved.role, room?.mapSync, clientId]);
 
-  // Guest: automatically enter the game map the instant the host accepts
+  const autoEnteredRef = React.useRef(false);
+  // Guest: automatically create/activate a game if fresh browser, then enter map
   useEffect(() => {
     const req = room?.requests?.[clientId];
-    if (activeRoomId && isGuestFromUrl && room?.hostId !== clientId && req?.status === "accepted") {
+    if (!activeRoomId || !isGuestFromUrl || room?.hostId === clientId || req?.status !== "accepted") return;
+    if (autoEnteredRef.current) return;
+    autoEnteredRef.current = true;
+    (async () => {
+      try {
+        const lib = getLibraryState();
+        if (!lib?.activeGame) {
+          const scenario = lib?.scenarios?.[0];
+          if (scenario?.id) {
+            const created = await createGame({
+              name: `Oda ${activeRoomId}`,
+              scenarioId: scenario.id,
+              country: req.country || "Türkiye",
+            });
+            const newId = created?.id || created?.game?.id;
+            if (newId) await activateGame(newId);
+          }
+        }
+      } catch { /* ignore and still try entering */ }
       try { enterGame(); } catch { /* ignore */ }
-    }
+    })();
   }, [activeRoomId, isGuestFromUrl, room?.hostId, room?.requests, clientId]);
 
   if (!activeRoomId) {
