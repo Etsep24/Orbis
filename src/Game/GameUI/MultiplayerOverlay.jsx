@@ -1,0 +1,419 @@
+import React, { useEffect, useMemo, useState } from "react";
+import {
+  closeRoom,
+  createRoom,
+  getClientId,
+  getRoomIdFromUrl,
+  getSavedSession,
+  getShareLink,
+  requestJoinRoom,
+  respondJoinRequest,
+  saveSession,
+  subscribeRoom,
+} from "../../runtime/multiplayer.js";
+import { copyToClipboard } from "../../runtime/clipboard.js";
+
+const POPULAR_REGIONS = [
+  "Türkiye", "Almanya", "Fransa", "İngiltere", "İtalya", "İspanya", "Rusya",
+  "ABD", "Çin", "Japonya", "Brezilya", "Mısır", "İran", "Yunanistan",
+  "Polonya", "Ukrayna", "Hindistan", "Suudi Arabistan", "Güney Kore", "Kanada",
+];
+
+const cardStyle = {
+  background: "#13161d",
+  border: "1px solid rgba(255,255,255,0.12)",
+  borderTop: "2px solid #e6b84c",
+  borderRadius: "16px",
+  boxShadow: "0 24px 60px rgba(0,0,0,0.65)",
+  color: "#f4f5f7",
+  fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
+  maxWidth: "440px",
+  padding: "1.25rem 1.35rem",
+  width: "calc(100vw - 2rem)",
+};
+
+const btnPrimary = {
+  background: "#e6b84c",
+  border: "none",
+  borderRadius: "10px",
+  color: "#111318",
+  cursor: "pointer",
+  fontSize: "0.86rem",
+  fontWeight: 800,
+  padding: "0.68rem 1rem",
+};
+
+const btnGhost = {
+  background: "rgba(255,255,255,0.07)",
+  border: "1px solid rgba(255,255,255,0.14)",
+  borderRadius: "10px",
+  color: "#f4f5f7",
+  cursor: "pointer",
+  fontSize: "0.84rem",
+  fontWeight: 600,
+  padding: "0.65rem 0.95rem",
+};
+
+const inputStyle = {
+  background: "rgba(255,255,255,0.06)",
+  border: "1px solid rgba(255,255,255,0.15)",
+  borderRadius: "10px",
+  color: "#fff",
+  fontSize: "0.9rem",
+  outline: "none",
+  padding: "0.62rem 0.8rem",
+  width: "100%",
+};
+
+export const MultiplayerInvitePanel = ({ open, onClose, scenarioName = "", countryName = "" }) => {
+  const [roomId, setRoomId] = useState(() => getSavedSession().roomId);
+  const [room, setRoom] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [copied, setCopied] = useState(false);
+
+  useEffect(() => {
+    if (!roomId) { setRoom(null); return undefined; }
+    return subscribeRoom(
+      roomId,
+      (data) => setRoom(data),
+      () => setError("Firebase bağlantısı kurulamadı. Realtime Database kurallarını kontrol edin."),
+    );
+  }, [roomId]);
+
+  if (!open) return null;
+
+  const shareLink = roomId ? getShareLink(roomId) : "";
+  const players = room?.players ? Object.values(room.players) : [];
+
+  const handleOpenRoom = async () => {
+    setBusy(true);
+    setError("");
+    try {
+      const created = await createRoom({
+        hostName: "Ev Sahibi",
+        scenarioName,
+        hostCountry: countryName,
+      });
+      setRoomId(created.roomId);
+      setRoom(created);
+    } catch (err) {
+      setError(`Oda açılamadı: ${err?.message || "Bağlantı hatası"}. Firebase RTDB kurallarının okuma/yazma izni açık olmalıdır.`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCopy = async () => {
+    if (!shareLink) return;
+    await copyToClipboard(shareLink);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1800);
+  };
+
+  const handleCloseRoom = async () => {
+    if (roomId) await closeRoom(roomId);
+    setRoomId("");
+    setRoom(null);
+  };
+
+  return (
+    <div
+      style={{
+        alignItems: "center",
+        background: "rgba(7,9,13,0.72)",
+        backdropFilter: "blur(6px)",
+        display: "flex",
+        inset: 0,
+        justifyContent: "center",
+        position: "fixed",
+        zIndex: 2147483100,
+      }}
+    >
+      <div style={cardStyle}>
+        <div style={{ alignItems: "center", display: "flex", justifyContent: "space-between", marginBottom: "0.75rem" }}>
+          <div>
+            <div style={{ color: "#e6b84c", fontSize: "0.66rem", fontWeight: 800, letterSpacing: "0.2em", textTransform: "uppercase" }}>
+              ORBIS ÇEVRİMİÇİ
+            </div>
+            <h3 style={{ fontSize: "1.15rem", fontWeight: 800, margin: "0.2rem 0 0" }}>
+              Davet Et &amp; Paylaşıma Aç
+            </h3>
+          </div>
+          <button type="button" onClick={onClose} style={{ ...btnGhost, padding: "0.35rem 0.65rem" }}>✕</button>
+        </div>
+
+        {!roomId ? (
+          <>
+            <p style={{ color: "rgba(244,245,247,0.7)", fontSize: "0.86rem", lineHeight: 1.5, margin: "0 0 1rem" }}>
+              Oyunu paylaşıma açtığında özel bir davet bağlantısı oluşur. Bağlantıyı arkadaşına gönder; bölge seçip katılma isteği gönderdiğinde ekranına onay bildirimi düşer.
+            </p>
+            {error && <div style={{ color: "#f87171", fontSize: "0.8rem", marginBottom: "0.8rem" }}>{error}</div>}
+            <div style={{ display: "flex", gap: "0.55rem", justifyContent: "flex-end" }}>
+              <button type="button" onClick={onClose} style={btnGhost}>Vazgeç</button>
+              <button type="button" onClick={handleOpenRoom} disabled={busy} style={btnPrimary}>
+                {busy ? "Açılıyor…" : "Paylaşıma Aç"}
+              </button>
+            </div>
+          </>
+        ) : (
+          <>
+            <div style={{ background: "rgba(74,222,128,0.1)", border: "1px solid rgba(74,222,128,0.28)", borderRadius: "10px", color: "#86efac", fontSize: "0.8rem", fontWeight: 700, marginBottom: "0.85rem", padding: "0.55rem 0.75rem" }}>
+              ● Oda Açık · Kod: <span style={{ color: "#fff", letterSpacing: "0.1em" }}>{roomId}</span>
+            </div>
+
+            <label style={{ color: "rgba(244,245,247,0.65)", display: "block", fontSize: "0.74rem", fontWeight: 700, marginBottom: "0.3rem" }}>
+              Arkadaşına Gönderilecek Davet Linki
+            </label>
+            <div style={{ display: "flex", gap: "0.45rem", marginBottom: "0.95rem" }}>
+              <input type="text" readOnly value={shareLink} style={{ ...inputStyle, fontSize: "0.78rem" }} onFocus={(e) => e.target.select()} />
+              <button type="button" onClick={handleCopy} style={{ ...btnPrimary, flexShrink: 0, padding: "0.6rem 0.85rem" }}>
+                {copied ? "Kopyalandı" : "Kopyala"}
+              </button>
+            </div>
+
+            <div style={{ marginBottom: "1rem" }}>
+              <div style={{ color: "rgba(244,245,247,0.65)", fontSize: "0.74rem", fontWeight: 700, marginBottom: "0.4rem" }}>
+                Odadaki Oyuncular ({players.length})
+              </div>
+              <div style={{ display: "flex", flexDirection: "column", gap: "0.35rem", maxHeight: "140px", overflowY: "auto" }}>
+                {players.map((p) => (
+                  <div key={p.id} style={{ background: "rgba(255,255,255,0.05)", borderRadius: "8px", display: "flex", justifyContent: "space-between", fontSize: "0.82rem", padding: "0.45rem 0.65rem" }}>
+                    <span style={{ fontWeight: 700 }}>{p.name}</span>
+                    <span style={{ color: "#e6b84c", fontSize: "0.78rem" }}>{p.country}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            {error && <div style={{ color: "#f87171", fontSize: "0.8rem", marginBottom: "0.75rem" }}>{error}</div>}
+            <div style={{ display: "flex", gap: "0.55rem", justifyContent: "space-between" }}>
+              <button type="button" onClick={handleCloseRoom} style={{ ...btnGhost, color: "#fca5a5" }}>Odayı Kapat</button>
+              <button type="button" onClick={onClose} style={btnPrimary}>Tamam</button>
+            </div>
+          </>
+        )}
+      </div>
+    </div>
+  );
+};
+
+export const MultiplayerOverlay = ({ countryName = "" }) => {
+  const urlRoomId = useMemo(() => getRoomIdFromUrl(), []);
+  const saved = useMemo(() => getSavedSession(), []);
+  const activeRoomId = urlRoomId || saved.roomId;
+  const isGuestFromUrl = Boolean(urlRoomId) && saved.role !== "host";
+
+  const [room, setRoom] = useState(null);
+  const [guestName, setGuestName] = useState("");
+  const [selectedCountry, setSelectedCountry] = useState(countryName || "Türkiye");
+  const [guestSubmitted, setGuestSubmitted] = useState(false);
+  const [inviteOpen, setInviteOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  const clientId = useMemo(() => getClientId(), []);
+
+  useEffect(() => {
+    const open = () => setInviteOpen(true);
+    window.addEventListener("orbis:open-invite", open);
+    return () => window.removeEventListener("orbis:open-invite", open);
+  }, []);
+
+  useEffect(() => {
+    if (!activeRoomId) return undefined;
+    return subscribeRoom(
+      activeRoomId,
+      (data) => setRoom(data),
+      () => setError("Odaya bağlanılamadı."),
+    );
+  }, [activeRoomId]);
+
+  if (!activeRoomId) {
+    return (
+      <MultiplayerInvitePanel
+        open={inviteOpen}
+        onClose={() => setInviteOpen(false)}
+        countryName={countryName}
+      />
+    );
+  }
+
+  const isHost = room?.hostId === clientId || (!isGuestFromUrl && saved.role === "host");
+  const myRequest = room?.requests?.[clientId];
+  const pendingRequests = isHost && room?.requests
+    ? Object.values(room.requests).filter((r) => r && r.status === "pending")
+    : [];
+
+  // Guest opened ?room=XXXX link
+  if (isGuestFromUrl && !isHost) {
+    const status = myRequest?.status;
+    if (status === "accepted") {
+      return (
+        <div style={{ alignItems: "center", bottom: "1rem", display: "flex", gap: "0.5rem", left: "50%", pointerEvents: "none", position: "fixed", transform: "translateX(-50%)", zIndex: 2147483050 }}>
+          <div style={{ background: "rgba(13,16,22,0.92)", border: "1px solid rgba(74,222,128,0.45)", borderRadius: "999px", color: "#86efac", fontSize: "0.74rem", fontWeight: 700, padding: "0.35rem 0.85rem" }}>
+            ● Oda: {activeRoomId} · {myRequest.country} (Kabul Edildi)
+          </div>
+        </div>
+      );
+    }
+
+    const handleJoin = async (e) => {
+      e.preventDefault();
+      if (!selectedCountry.trim()) return;
+      setBusy(true);
+      setError("");
+      try {
+        await requestJoinRoom({
+          roomId: activeRoomId,
+          playerName: guestName.trim() || "Oyuncu",
+          country: selectedCountry.trim(),
+        });
+        setGuestSubmitted(true);
+      } catch (err) {
+        setError(`İstek gönderilemedi: ${err?.message || "Bağlantı hatası"}`);
+      } finally {
+        setBusy(false);
+      }
+    };
+
+    const handleLeave = () => {
+      saveSession("", "");
+      const url = new URL(window.location.href);
+      url.searchParams.delete("room");
+      window.history.replaceState({}, "", url.toString());
+      window.location.reload();
+    };
+
+    return (
+      <div style={{ alignItems: "center", background: "rgba(7,9,13,0.82)", backdropFilter: "blur(8px)", display: "flex", inset: 0, justifyContent: "center", position: "fixed", zIndex: 2147483150 }}>
+        <div style={cardStyle}>
+          <div style={{ color: "#e6b84c", fontSize: "0.66rem", fontWeight: 800, letterSpacing: "0.2em", textTransform: "uppercase" }}>
+            ORBIS · ODA {activeRoomId}
+          </div>
+
+          {status === "rejected" ? (
+            <>
+              <h3 style={{ color: "#f87171", fontSize: "1.15rem", fontWeight: 800, margin: "0.35rem 0 0.6rem" }}>
+                Katılım İsteği Reddedildi
+              </h3>
+              <p style={{ color: "rgba(244,245,247,0.72)", fontSize: "0.86rem", margin: "0 0 1rem" }}>
+                Ev sahibi bu odaya katılım isteğini onaylamadı.
+              </p>
+              <button type="button" onClick={handleLeave} style={btnPrimary}>Ana Menüye Dön</button>
+            </>
+          ) : guestSubmitted || status === "pending" ? (
+            <>
+              <h3 style={{ fontSize: "1.15rem", fontWeight: 800, margin: "0.35rem 0 0.55rem" }}>
+                Ev Sahibinin Onayı Bekleniyor…
+              </h3>
+              <p style={{ color: "rgba(244,245,247,0.74)", fontSize: "0.86rem", lineHeight: 1.5, margin: "0 0 1rem" }}>
+                Talep ettiğin bölge: <strong style={{ color: "#e6b84c" }}>{myRequest?.country || selectedCountry}</strong>
+                <br />
+                Arkadaşın onayladığında odaya alınacaksın.
+              </p>
+              <button type="button" onClick={handleLeave} style={btnGhost}>İptal</button>
+            </>
+          ) : (
+            <form onSubmit={handleJoin}>
+              <h3 style={{ fontSize: "1.15rem", fontWeight: 800, margin: "0.35rem 0 0.45rem" }}>
+                Odaya Katıl
+              </h3>
+              <p style={{ color: "rgba(244,245,247,0.68)", fontSize: "0.84rem", margin: "0 0 0.9rem" }}>
+                Oynamak istediğin ülkeyi/bölgeyi seç ve ev sahibine katılım isteği gönder.
+              </p>
+
+              <label style={{ color: "rgba(244,245,247,0.7)", display: "block", fontSize: "0.75rem", fontWeight: 700, marginBottom: "0.28rem" }}>
+                Adın
+              </label>
+              <input
+                type="text"
+                value={guestName}
+                onChange={(e) => setGuestName(e.target.value)}
+                placeholder="Örn: Ahmet"
+                style={{ ...inputStyle, marginBottom: "0.75rem" }}
+              />
+
+              <label style={{ color: "rgba(244,245,247,0.7)", display: "block", fontSize: "0.75rem", fontWeight: 700, marginBottom: "0.28rem" }}>
+                Talep Ettiğin Ülke / Bölge
+              </label>
+              <input
+                type="text"
+                list="orbis-region-list"
+                value={selectedCountry}
+                onChange={(e) => setSelectedCountry(e.target.value)}
+                placeholder="Ülke adı yaz veya seç…"
+                required
+                style={{ ...inputStyle, marginBottom: "0.95rem" }}
+              />
+              <datalist id="orbis-region-list">
+                {POPULAR_REGIONS.map((name) => <option key={name} value={name} />)}
+              </datalist>
+
+              {error && <div style={{ color: "#f87171", fontSize: "0.8rem", marginBottom: "0.75rem" }}>{error}</div>}
+
+              <div style={{ display: "flex", gap: "0.55rem", justifyContent: "flex-end" }}>
+                <button type="button" onClick={handleLeave} style={btnGhost}>Vazgeç</button>
+                <button type="submit" disabled={busy} style={btnPrimary}>
+                  {busy ? "Gönderiliyor…" : "İstek Gönder"}
+                </button>
+              </div>
+            </form>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  // Host approval popup when a friend requests to join
+  if (isHost && pendingRequests.length > 0) {
+    const req = pendingRequests[0];
+    const decide = async (accept) => {
+      try {
+        await respondJoinRequest({
+          roomId: activeRoomId,
+          playerId: req.id,
+          accept,
+          playerData: req,
+        });
+      } catch { /* ignore */ }
+    };
+
+    return (
+      <div style={{ alignItems: "center", background: "rgba(7,9,13,0.76)", backdropFilter: "blur(6px)", display: "flex", inset: 0, justifyContent: "center", position: "fixed", zIndex: 2147483150 }}>
+        <div style={cardStyle}>
+          <div style={{ color: "#e6b84c", fontSize: "0.66rem", fontWeight: 800, letterSpacing: "0.2em", textTransform: "uppercase" }}>
+            KATILIM İSTEĞİ · ODA {activeRoomId}
+          </div>
+          <h3 style={{ fontSize: "1.18rem", fontWeight: 800, margin: "0.35rem 0 0.55rem" }}>
+            Odaya bu kişi gelsin mi?
+          </h3>
+          <div style={{ background: "rgba(255,255,255,0.05)", border: "1px solid rgba(255,255,255,0.1)", borderRadius: "10px", marginBottom: "1rem", padding: "0.75rem 0.9rem" }}>
+            <div style={{ fontSize: "0.95rem", fontWeight: 800, marginBottom: "0.25rem" }}>{req.name}</div>
+            <div style={{ color: "rgba(244,245,247,0.76)", fontSize: "0.86rem" }}>
+              Talep ettiği bölge: <strong style={{ color: "#e6b84c" }}>{req.country}</strong>
+            </div>
+          </div>
+          <div style={{ display: "flex", gap: "0.6rem", justifyContent: "flex-end" }}>
+            <button type="button" onClick={() => decide(false)} style={{ ...btnGhost, borderColor: "rgba(248,113,113,0.4)", color: "#fca5a5" }}>
+              Reddet
+            </button>
+            <button type="button" onClick={() => decide(true)} style={{ ...btnPrimary, background: "#4ade80", color: "#0b140d" }}>
+              Kabul Et
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <MultiplayerInvitePanel
+      open={inviteOpen}
+      onClose={() => setInviteOpen(false)}
+      countryName={countryName}
+    />
+  );
+};
+
+export default MultiplayerOverlay;

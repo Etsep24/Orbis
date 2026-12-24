@@ -22,6 +22,7 @@ import { DISCORD_URL, GITHUB_URL, REDDIT_URL } from "../../runtime/communityLink
 import { useCountryDisplayName } from "../../runtime/polityNames.js";
 import { DateWidget } from "./time";
 import { IconWarning } from "./Icons.jsx";
+import { MultiplayerInvitePanel, MultiplayerOverlay } from "./MultiplayerOverlay.jsx";
 import { Other } from "./other";
 import { Toolbar } from "./chat";
 import MapModeSelector from "./MapModeSelector.jsx";
@@ -1016,6 +1017,7 @@ const Main = ({
       <PromptLimitNotice />
       <FallbackSwitchNotice />
       <AgentWaitingNotice />
+      <MultiplayerOverlay countryName={activeCountryName || activeGame?.country || ""} />
     </>
   );
 };

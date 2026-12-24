@@ -1,0 +1,226 @@
+// ORBIS Online Multiplayer — Firebase Realtime Database (REST + SSE, zero extra deps)
+export const FIREBASE_CONFIG = Object.freeze({
+  apiKey: "AIzaSyBaoQMYQK4q8EYkApkpheWBQ4UA5za7M6I",
+  authDomain: "aynurapp.firebaseapp.com",
+  databaseURL: "https://aynurapp-default-rtdb.firebaseio.com",
+  projectId: "aynurapp",
+  storageBucket: "aynurapp.firebasestorage.app",
+  messagingSenderId: "154453854819",
+  appId: "1:154453854819:web:ff3b8098aa6eabe9c14656",
+  measurementId: "G-P6JYDELD8G",
+});
+
+const DB_URL = FIREBASE_CONFIG.databaseURL.replace(/\/$/, "");
+const ROOM_KEY = "orbis:mp:room";
+const ROLE_KEY = "orbis:mp:role";
+const CLIENT_ID_KEY = "orbis:mp:clientId";
+
+export const getClientId = () => {
+  try {
+    let id = sessionStorage.getItem(CLIENT_ID_KEY);
+    if (!id) {
+      id = `p_${Math.random().toString(36).slice(2, 10)}_${Date.now().toString(36)}`;
+      sessionStorage.setItem(CLIENT_ID_KEY, id);
+    }
+    return id;
+  } catch {
+    return `p_${Math.random().toString(36).slice(2, 10)}`;
+  }
+};
+
+export const generateRoomId = () => {
+  const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  let out = "";
+  for (let i = 0; i < 6; i += 1) {
+    out += chars[Math.floor(Math.random() * chars.length)];
+  }
+  return out;
+};
+
+export const getShareLink = (roomId) => {
+  if (typeof window === "undefined" || !roomId) return "";
+  const url = new URL(window.location.href);
+  url.searchParams.set("room", roomId);
+  return url.toString();
+};
+
+export const getRoomIdFromUrl = () => {
+  if (typeof window === "undefined") return "";
+  try {
+    return (new URLSearchParams(window.location.search).get("room") || "").trim().toUpperCase();
+  } catch {
+    return "";
+  }
+};
+
+export const getSavedSession = () => {
+  try {
+    return {
+      roomId: sessionStorage.getItem(ROOM_KEY) || "",
+      role: sessionStorage.getItem(ROLE_KEY) || "",
+    };
+  } catch {
+    return { roomId: "", role: "" };
+  }
+};
+
+export const saveSession = (roomId, role) => {
+  try {
+    if (roomId) sessionStorage.setItem(ROOM_KEY, roomId);
+    else sessionStorage.removeItem(ROOM_KEY);
+    if (role) sessionStorage.setItem(ROLE_KEY, role);
+    else sessionStorage.removeItem(ROLE_KEY);
+  } catch { /* private mode */ }
+};
+
+const roomPath = (roomId, sub = "") => `${DB_URL}/orbis_rooms/${encodeURIComponent(roomId)}${sub ? `/${sub}` : ""}.json`;
+
+const fbFetch = async (url, options = {}) => {
+  const res = await fetch(url, {
+    ...options,
+    headers: { "Content-Type": "application/json", ...(options.headers || {}) },
+  });
+  if (!res.ok) {
+    throw new Error(`Firebase HTTP ${res.status}`);
+  }
+  return res.json();
+};
+
+export const createRoom = async ({ hostName = "Ev Sahibi", scenarioName = "", hostCountry = "" } = {}) => {
+  const roomId = generateRoomId();
+  const hostId = getClientId();
+  const payload = {
+    roomId,
+    hostId,
+    hostName,
+    scenarioName,
+    createdAt: Date.now(),
+    status: "open",
+    players: {
+      [hostId]: {
+        id: hostId,
+        name: hostName,
+        country: hostCountry || "Belirtilmedi",
+        role: "host",
+        joinedAt: Date.now(),
+      },
+    },
+    requests: {},
+    syncVersion: 1,
+  };
+  await fbFetch(roomPath(roomId), { method: "PUT", body: JSON.stringify(payload) });
+  saveSession(roomId, "host");
+  return payload;
+};
+
+export const fetchRoom = async (roomId) => {
+  if (!roomId) return null;
+  return fbFetch(roomPath(roomId), { method: "GET" });
+};
+
+export const requestJoinRoom = async ({ roomId, playerName, country }) => {
+  const clientId = getClientId();
+  const req = {
+    id: clientId,
+    name: (playerName || "Oyuncu").trim().slice(0, 40),
+    country: (country || "").trim().slice(0, 60),
+    status: "pending",
+    requestedAt: Date.now(),
+  };
+  await fbFetch(roomPath(roomId, `requests/${clientId}`), {
+    method: "PUT",
+    body: JSON.stringify(req),
+  });
+  saveSession(roomId, "guest");
+  return req;
+};
+
+export const respondJoinRequest = async ({ roomId, playerId, accept, playerData }) => {
+  if (accept) {
+    await fbFetch(roomPath(roomId, `players/${playerId}`), {
+      method: "PUT",
+      body: JSON.stringify({
+        id: playerId,
+        name: playerData?.name || "Oyuncu",
+        country: playerData?.country || "Belirtilmedi",
+        role: "guest",
+        joinedAt: Date.now(),
+      }),
+    });
+  }
+  await fbFetch(roomPath(roomId, `requests/${playerId}/status`), {
+    method: "PUT",
+    body: JSON.stringify(accept ? "accepted" : "rejected"),
+  });
+};
+
+export const publishMapSync = async ({ roomId, regionOwnershipOverrides = {}, currentDate = "", lastAction = "" }) => {
+  if (!roomId) return null;
+  const payload = {
+    updatedAt: Date.now(),
+    by: getClientId(),
+    currentDate: String(currentDate || ""),
+    lastAction: String(lastAction || "").slice(0, 200),
+    regionOwnershipOverrides: regionOwnershipOverrides || {},
+  };
+  await fbFetch(roomPath(roomId, "mapSync"), {
+    method: "PUT",
+    body: JSON.stringify(payload),
+  });
+  return payload;
+};
+
+export const closeRoom = async (roomId) => {
+  if (!roomId) return;
+  try {
+    await fbFetch(roomPath(roomId), { method: "DELETE" });
+  } catch { /* ignore */ }
+  saveSession("", "");
+};
+
+export const subscribeRoom = (roomId, onUpdate, onError) => {
+  if (!roomId) return () => {};
+  let stopped = false;
+  let pollTimer = null;
+  let es = null;
+
+  const pollOnce = async () => {
+    if (stopped) return;
+    try {
+      const data = await fetchRoom(roomId);
+      if (!stopped) onUpdate(data);
+    } catch (err) {
+      if (!stopped && onError) onError(err);
+    }
+  };
+
+  const startPolling = () => {
+    if (stopped || pollTimer) return;
+    pollOnce();
+    pollTimer = setInterval(pollOnce, 2500);
+  };
+
+  if (typeof EventSource !== "undefined") {
+    try {
+      es = new EventSource(roomPath(roomId));
+      es.addEventListener("put", () => { pollOnce(); });
+      es.addEventListener("patch", () => { pollOnce(); });
+      es.onerror = () => {
+        if (es) { try { es.close(); } catch { /* ignore */ } es = null; }
+        startPolling();
+      };
+    } catch {
+      startPolling();
+    }
+  } else {
+    startPolling();
+  }
+
+  pollOnce();
+
+  return () => {
+    stopped = true;
+    if (es) { try { es.close(); } catch { /* ignore */ } }
+    if (pollTimer) clearInterval(pollTimer);
+  };
+};

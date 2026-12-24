@@ -3569,6 +3569,16 @@ const SettingsMenu = ({
                     {typeof onOpenDebugConsole === "function" && (
                         <QuickAction title="AI debug console" description="Every AI call, its prompt, answer and cost" symbol="◈" onClick={() => runAndClose(onOpenDebugConsole)} />
                     )}
+                    <QuickAction
+                        title="Davet Et · Paylaşıma Aç"
+                        description="Oda bağlantısı oluştur ve arkadaşını davet et"
+                        symbol="⊕"
+                        tone="blue"
+                        onClick={() => {
+                            if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("orbis:open-invite"));
+                            onClose?.();
+                        }}
+                    />
                 </div>
             </QuickMenuPanel>
         );
