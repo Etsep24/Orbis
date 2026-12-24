@@ -6,11 +6,13 @@ import {
   getRoomIdFromUrl,
   getSavedSession,
   getShareLink,
+  publishMapSync,
   requestJoinRoom,
   respondJoinRequest,
   saveSession,
   subscribeRoom,
 } from "../../runtime/multiplayer.js";
+import { getRuntimeValue, primeRuntimeValue, subscribeRuntime } from "../../runtime/runtimeStore.js";
 import { copyToClipboard } from "../../runtime/clipboard.js";
 
 const POPULAR_REGIONS = [
@@ -228,6 +230,41 @@ export const MultiplayerOverlay = ({ countryName = "" }) => {
       () => setError("Odaya bağlanılamadı."),
     );
   }, [activeRoomId]);
+
+  const lastPushedRef = React.useRef("");
+  const lastAppliedSyncRef = React.useRef(0);
+
+  // Host: automatically push map ownership updates whenever AI or player changes territory
+  useEffect(() => {
+    if (!activeRoomId || saved.role !== "host") return undefined;
+    return subscribeRuntime("gameState", (gs) => {
+      const overrides = gs?.regionOwnershipOverrides;
+      if (!overrides || typeof overrides !== "object") return;
+      const sig = JSON.stringify(overrides);
+      if (sig === lastPushedRef.current) return;
+      lastPushedRef.current = sig;
+      publishMapSync({
+        roomId: activeRoomId,
+        regionOwnershipOverrides: overrides,
+        currentDate: gs?.currentDate || "",
+      }).catch(() => {});
+    });
+  }, [activeRoomId, saved.role]);
+
+  // Guest: automatically apply incoming map ownership changes from host
+  useEffect(() => {
+    const sync = room?.mapSync;
+    if (!activeRoomId || saved.role === "host" || !sync?.updatedAt) return;
+    if (sync.by === clientId || sync.updatedAt <= lastAppliedSyncRef.current) return;
+    lastAppliedSyncRef.current = sync.updatedAt;
+    const current = getRuntimeValue("gameState");
+    if (current && typeof current === "object") {
+      primeRuntimeValue("gameState", {
+        ...current,
+        regionOwnershipOverrides: sync.regionOwnershipOverrides || {},
+      });
+    }
+  }, [activeRoomId, saved.role, room?.mapSync, clientId]);
 
   if (!activeRoomId) {
     return (
