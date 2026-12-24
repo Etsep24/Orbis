@@ -7,6 +7,7 @@ import { useBackToClose } from "../../runtime/backToClose.js";
 import { dedupeByName, landHolderNames, pickableCountries } from "../../runtime/countryList.js";
 import ReactDOM from "react-dom";
 import { IconBell, IconClose, IconMessage, IconVolumeOff, IconVolumeOn } from "./Icons.jsx";
+import { fetchRoom, getSavedSession, sendRoomMessage } from "../../runtime/multiplayer.js";
 import { sendDiplomaticMessage, startDiplomaticChat, loadDiplomaticHistory } from "../AI/main.jsx";
 import { answerPeaceInChat, checkDemandReply, ensureCountryAssessed, processPendingEventOutreach, runChatActionBatch } from "../AI/gameplayLazy.js";
 import { CallToArmsCard, PeaceOfferCard, PeaceTermsForm, sendPeaceAnswer } from "./warAndPeace.jsx";
@@ -1657,6 +1658,39 @@ const ConversationView = ({ chat, playerCountry, gameDate, world = {}, onDelete,
         const fetchLeaderResponse = async (country, playerMessage) => {
             if (isPlayerCountry(country)) {
                 return;
+            }
+            // In an active online room, if the target country is controlled by a
+            // real player, bypass AI completely and send straight to Firebase.
+            const mpSession = getSavedSession();
+            if (mpSession?.roomId) {
+                try {
+                    const room = await fetchRoom(mpSession.roomId);
+                    const targetKey = String(country?.name || "").trim().toLowerCase();
+                    const humanOwner = Object.values(room?.players || {}).find(
+                        (p) => p?.country && String(p.country).trim().toLowerCase() === targetKey,
+                    );
+                    if (humanOwner) {
+                        await sendRoomMessage({
+                            roomId: mpSession.roomId,
+                            fromName: playerCountry?.name || "Oyuncu",
+                            fromCountry: playerCountry?.name || "",
+                            toCountry: country.name,
+                            text: playerMessage,
+                        });
+                        const noticeMsg = {
+                            id: newThreadId("msg"),
+                            role: "leader",
+                            speaker: country.name,
+                            code: country.code,
+                            text: `📡 [Gerçek Oyuncu: ${humanOwner.name}] Mesajınız yapay zekâya gitmedi; doğrudan oyuncunun mesaj kutusuna iletildi.`,
+                            time: gameDate,
+                        };
+                        const next = [...messagesRef.current, noticeMsg];
+                        messagesRef.current = next;
+                        setMessages(next);
+                        return;
+                    }
+                } catch { /* fall through to AI only if room check fails */ }
             }
             setIsLoading(true);
             setSpeakingCountry(country);
