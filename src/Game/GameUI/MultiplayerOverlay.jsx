@@ -10,9 +10,11 @@ import {
   requestJoinRoom,
   respondJoinRequest,
   saveSession,
+  sendRoomMessage,
   subscribeRoom,
 } from "../../runtime/multiplayer.js";
 import { getRuntimeValue, primeRuntimeValue, subscribeRuntime } from "../../runtime/runtimeStore.js";
+import { enterGame } from "../../runtime/gameEntry.js";
 import { copyToClipboard } from "../../runtime/clipboard.js";
 
 const POPULAR_REGIONS = [
@@ -276,6 +278,14 @@ export const MultiplayerOverlay = ({ countryName = "" }) => {
     }
   }, [activeRoomId, saved.role, room?.mapSync, clientId]);
 
+  // Guest: automatically enter the game map the instant the host accepts
+  useEffect(() => {
+    const req = room?.requests?.[clientId];
+    if (activeRoomId && isGuestFromUrl && room?.hostId !== clientId && req?.status === "accepted") {
+      try { enterGame(); } catch { /* ignore */ }
+    }
+  }, [activeRoomId, isGuestFromUrl, room?.hostId, room?.requests, clientId]);
+
   if (!activeRoomId) {
     return (
       <MultiplayerInvitePanel
@@ -305,9 +315,25 @@ export const MultiplayerOverlay = ({ countryName = "" }) => {
       );
     }
 
+    const takenCountries = new Set(
+      [
+        ...Object.values(room?.players || {}).map((p) => p?.country),
+        ...Object.values(room?.requests || {})
+          .filter((r) => r?.status === "pending" && r?.id !== clientId)
+          .map((r) => r?.country),
+      ]
+        .filter(Boolean)
+        .map((c) => String(c).trim().toLowerCase()),
+    );
+    const isCountryTaken = Boolean(selectedCountry.trim()) && takenCountries.has(selectedCountry.trim().toLowerCase());
+
     const handleJoin = async (e) => {
       e.preventDefault();
       if (!selectedCountry.trim()) return;
+      if (isCountryTaken) {
+        setError("Bu ülke odada dolu! Lütfen başka bir ülke seçin.");
+        return;
+      }
       setBusy(true);
       setError("");
       try {
@@ -394,14 +420,24 @@ export const MultiplayerOverlay = ({ countryName = "" }) => {
                 style={{ ...inputStyle, marginBottom: "0.95rem" }}
               />
               <datalist id="orbis-region-list">
-                {POPULAR_REGIONS.map((name) => <option key={name} value={name} />)}
+                {POPULAR_REGIONS.map((name) => (
+                  <option key={name} value={name} disabled={takenCountries.has(name.toLowerCase())}>
+                    {takenCountries.has(name.toLowerCase()) ? `${name} (DOLU)` : name}
+                  </option>
+                ))}
               </datalist>
+
+              {isCountryTaken && (
+                <div style={{ background: "rgba(248,113,113,0.12)", border: "1px solid rgba(248,113,113,0.35)", borderRadius: "8px", color: "#fca5a5", fontSize: "0.78rem", fontWeight: 700, marginBottom: "0.75rem", padding: "0.45rem 0.65rem" }}>
+                  Bu ülke odada dolu! Lütfen başka bir ülke seçin.
+                </div>
+              )}
 
               {error && <div style={{ color: "#f87171", fontSize: "0.8rem", marginBottom: "0.75rem" }}>{error}</div>}
 
               <div style={{ display: "flex", gap: "0.55rem", justifyContent: "flex-end" }}>
                 <button type="button" onClick={handleLeave} style={btnGhost}>Vazgeç</button>
-                <button type="submit" disabled={busy} style={btnPrimary}>
+                <button type="submit" disabled={busy || isCountryTaken} style={{ ...btnPrimary, opacity: busy || isCountryTaken ? 0.5 : 1 }}>
                   {busy ? "Gönderiliyor…" : "İstek Gönder"}
                 </button>
               </div>

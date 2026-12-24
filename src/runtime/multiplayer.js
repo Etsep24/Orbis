@@ -17,10 +17,10 @@ const CLIENT_ID_KEY = "orbis:mp:clientId";
 
 export const getClientId = () => {
   try {
-    let id = sessionStorage.getItem(CLIENT_ID_KEY);
+    let id = localStorage.getItem(CLIENT_ID_KEY);
     if (!id) {
       id = `p_${Math.random().toString(36).slice(2, 10)}_${Date.now().toString(36)}`;
-      sessionStorage.setItem(CLIENT_ID_KEY, id);
+      localStorage.setItem(CLIENT_ID_KEY, id);
     }
     return id;
   } catch {
@@ -56,8 +56,8 @@ export const getRoomIdFromUrl = () => {
 export const getSavedSession = () => {
   try {
     return {
-      roomId: sessionStorage.getItem(ROOM_KEY) || "",
-      role: sessionStorage.getItem(ROLE_KEY) || "",
+      roomId: localStorage.getItem(ROOM_KEY) || "",
+      role: localStorage.getItem(ROLE_KEY) || "",
     };
   } catch {
     return { roomId: "", role: "" };
@@ -66,10 +66,10 @@ export const getSavedSession = () => {
 
 export const saveSession = (roomId, role) => {
   try {
-    if (roomId) sessionStorage.setItem(ROOM_KEY, roomId);
-    else sessionStorage.removeItem(ROOM_KEY);
-    if (role) sessionStorage.setItem(ROLE_KEY, role);
-    else sessionStorage.removeItem(ROLE_KEY);
+    if (roomId) localStorage.setItem(ROOM_KEY, roomId);
+    else localStorage.removeItem(ROOM_KEY);
+    if (role) localStorage.setItem(ROLE_KEY, role);
+    else localStorage.removeItem(ROLE_KEY);
   } catch { /* private mode */ }
   if (typeof window !== "undefined") {
     window.dispatchEvent(new CustomEvent("orbis:mp-session", { detail: { roomId: roomId || "", role: role || "" } }));
@@ -155,6 +155,25 @@ export const respondJoinRequest = async ({ roomId, playerId, accept, playerData 
     method: "PUT",
     body: JSON.stringify(accept ? "accepted" : "rejected"),
   });
+};
+
+export const sendRoomMessage = async ({ roomId, fromName, fromCountry, toCountry = "ALL", text }) => {
+  if (!roomId || !text?.trim()) return null;
+  const msgId = `m_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+  const msg = {
+    id: msgId,
+    fromId: getClientId(),
+    fromName: (fromName || "Oyuncu").slice(0, 40),
+    fromCountry: (fromCountry || "Belirtilmedi").slice(0, 60),
+    toCountry: (toCountry || "ALL").slice(0, 60),
+    text: text.trim().slice(0, 1000),
+    sentAt: Date.now(),
+  };
+  await fbFetch(roomPath(roomId, `messages/${msgId}`), {
+    method: "PUT",
+    body: JSON.stringify(msg),
+  });
+  return msg;
 };
 
 export const publishMapSync = async ({ roomId, regionOwnershipOverrides = {}, currentDate = "", lastAction = "" }) => {
