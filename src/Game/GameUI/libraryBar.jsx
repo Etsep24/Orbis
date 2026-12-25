@@ -2686,6 +2686,7 @@ const LibraryTopBar = ({ onOpenSettings }) => {
   const [scenarioSort, setScenarioSort] = useState("recent");
   const [scenarioView, setScenarioView] = useState("all");
   const [menuOpen, setMenuOpenState] = useState(menuOpenDefault);
+  useEffect(() => subscribeMainMenu(() => setMenuOpenState(menuOpenDefault)), []);
   // Whether the player has opened a game since the page started
   // (runtime/gameEntry.js). Until then the library's active game is only the
   // one last played, and nothing of it is loaded behind this menu.
