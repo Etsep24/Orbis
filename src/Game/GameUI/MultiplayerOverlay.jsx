@@ -19,6 +19,29 @@ import { enterGame } from "../../runtime/gameEntry.js";
 import { closeMainMenu } from "./libraryBar.jsx";
 import { copyToClipboard } from "../../runtime/clipboard.js";
 
+const mpLogLines = [];
+const mpLog = (msg, extra) => {
+  const ts = new Date().toISOString();
+  const detail = extra !== undefined ? ` | ${typeof extra === "string" ? extra : JSON.stringify(extra)}` : "";
+  const line = `[${ts}] ${msg}${detail}`;
+  mpLogLines.push(line);
+  if (typeof window !== "undefined") window.__orbisMpLog = mpLogLines;
+};
+
+const downloadMpLog = () => {
+  try {
+    const blob = new Blob([mpLogLines.join("\n") || "No logs yet"], { type: "text/plain;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `orbis-mp-log-${Date.now()}.txt`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  } catch { /* ignore */ }
+};
+
 const POPULAR_REGIONS = [
   "Türkiye", "Almanya", "Fransa", "İngiltere", "İtalya", "İspanya", "Rusya",
   "ABD", "Çin", "Japonya", "Brezilya", "Mısır", "İran", "Yunanistan",
@@ -284,27 +307,36 @@ export const MultiplayerOverlay = ({ countryName = "" }) => {
   // Guest: automatically create/activate a game if fresh browser, then enter map
   useEffect(() => {
     const req = room?.requests?.[clientId];
+    mpLog("autoEnter check", { activeRoomId, isGuestFromUrl, hostId: room?.hostId, clientId, reqStatus: req?.status, reqCountry: req?.country });
     if (!activeRoomId || !isGuestFromUrl || room?.hostId === clientId || req?.status !== "accepted") return;
     if (autoEnteredRef.current) return;
     autoEnteredRef.current = true;
     (async () => {
       try {
         const lib = getLibraryState();
+        mpLog("library state", { hasActiveGame: Boolean(lib?.activeGame), activeId: lib?.activeGame?.id, scenarioCount: lib?.scenarios?.length ?? 0 });
         if (!lib?.activeGame) {
           const scenario = lib?.scenarios?.[0];
           if (scenario?.id) {
+            mpLog("createGame start", { scenarioId: scenario.id, country: req.country });
             const created = await createGame({
               name: `Oda ${activeRoomId}`,
               scenarioId: scenario.id,
               country: req.country || "Türkiye",
             });
             const newId = created?.id || created?.game?.id;
-            if (newId) await activateGame(newId);
+            mpLog("createGame done", { newId });
+            if (newId) {
+              await activateGame(newId);
+              mpLog("activateGame done", { newId });
+            }
           }
         }
-      } catch { /* ignore and still try entering */ }
-      try { enterGame(); } catch { /* ignore */ }
-      try { closeMainMenu(); } catch { /* ignore */ }
+      } catch (err) {
+        mpLog("autoEnter error", String(err?.message || err));
+      }
+      try { enterGame(); mpLog("enterGame called"); } catch (err) { mpLog("enterGame error", String(err?.message || err)); }
+      try { closeMainMenu(); mpLog("closeMainMenu called"); } catch (err) { mpLog("closeMainMenu error", String(err?.message || err)); }
     })();
   }, [activeRoomId, isGuestFromUrl, room?.hostId, room?.requests, clientId]);
 
@@ -329,10 +361,17 @@ export const MultiplayerOverlay = ({ countryName = "" }) => {
     const status = myRequest?.status;
     if (status === "accepted") {
       return (
-        <div style={{ alignItems: "center", bottom: "1rem", display: "flex", gap: "0.5rem", left: "50%", pointerEvents: "none", position: "fixed", transform: "translateX(-50%)", zIndex: 2147483050 }}>
-          <div style={{ background: "rgba(13,16,22,0.92)", border: "1px solid rgba(74,222,128,0.45)", borderRadius: "999px", color: "#86efac", fontSize: "0.74rem", fontWeight: 700, padding: "0.35rem 0.85rem" }}>
+        <div style={{ alignItems: "center", bottom: "1rem", display: "flex", gap: "0.45rem", left: "50%", position: "fixed", transform: "translateX(-50%)", zIndex: 2147483050 }}>
+          <div style={{ background: "rgba(13,16,22,0.92)", border: "1px solid rgba(74,222,128,0.45)", borderRadius: "999px", color: "#86efac", fontSize: "0.74rem", fontWeight: 700, padding: "0.35rem 0.85rem", pointerEvents: "none" }}>
             ● Oda: {activeRoomId} · {myRequest.country} (Kabul Edildi)
           </div>
+          <button
+            type="button"
+            onClick={downloadMpLog}
+            style={{ background: "rgba(13,16,22,0.92)", border: "1px solid rgba(230,184,76,0.55)", borderRadius: "999px", color: "#f7ecd0", cursor: "pointer", fontSize: "0.72rem", fontWeight: 700, padding: "0.35rem 0.7rem" }}
+          >
+            Log İndir
+          </button>
         </div>
       );
     }
