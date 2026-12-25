@@ -15,6 +15,7 @@ import {
   toEnglishCountryName,
 } from "../../runtime/multiplayer.js";
 import { getRuntimeValue, primeRuntimeValue, subscribeRuntime } from "../../runtime/runtimeStore.js";
+import { readGameData, readWorldState, writeGameData, writeWorldState } from "../../runtime/gameState.js";
 import { activateGame, createGame, getLibraryState, setOpenGameCountry } from "../../runtime/library.js";
 import { enterGame } from "../../runtime/gameEntry.js";
 import { closeMainMenu } from "./libraryBar.jsx";
@@ -125,14 +126,18 @@ export const MultiplayerInvitePanel = ({ open, onClose, scenarioName = "", count
         scenarioName,
         hostCountry: countryName,
       });
-      const currentWorld = getRuntimeValue("world");
-      const currentGame = getRuntimeValue("game");
-      if (currentWorld?.regionOwnershipOverrides) {
-        publishMapSync({
+      try {
+        const currentWorld = getRuntimeValue("world") || (await readWorldState());
+        const currentGame = getRuntimeValue("game") || (await readGameData());
+        const overrides = currentWorld?.regionOwnershipOverrides || {};
+        await publishMapSync({
           roomId: created.roomId,
-          regionOwnershipOverrides: currentWorld.regionOwnershipOverrides,
+          regionOwnershipOverrides: overrides,
           currentDate: currentGame?.currentDate || "",
-        }).catch(() => {});
+        });
+        mpLog("initial mapSync pushed", { count: Object.keys(overrides).length, date: currentGame?.currentDate });
+      } catch (syncErr) {
+        mpLog("initial mapSync error", String(syncErr?.message || syncErr));
       }
       setRoomId(created.roomId);
       setRoom(created);
@@ -281,41 +286,65 @@ export const MultiplayerOverlay = ({ countryName = "" }) => {
   const lastPushedRef = React.useRef("");
   const lastAppliedSyncRef = React.useRef(0);
 
-  // Host: automatically push map ownership updates whenever AI or player changes territory
+  // Host: automatically push map ownership updates whenever AI or player changes territory (plus once on mount)
   useEffect(() => {
     if (!activeRoomId || saved.role !== "host") return undefined;
-    return subscribeRuntime("world", (worldState) => {
-      const overrides = worldState?.regionOwnershipOverrides;
-      if (!overrides || typeof overrides !== "object") return;
-      const sig = JSON.stringify(overrides);
-      if (sig === lastPushedRef.current) return;
-      lastPushedRef.current = sig;
-      const currentGame = getRuntimeValue("game");
-      publishMapSync({
-        roomId: activeRoomId,
-        regionOwnershipOverrides: overrides,
-        currentDate: currentGame?.currentDate || "",
-      }).catch(() => {});
-    });
+    const pushSnapshot = async (worldState) => {
+      try {
+        const ws = worldState || getRuntimeValue("world") || (await readWorldState());
+        const overrides = ws?.regionOwnershipOverrides;
+        if (!overrides || typeof overrides !== "object") return;
+        const gs = getRuntimeValue("game") || (await readGameData());
+        const sig = JSON.stringify({ o: overrides, d: gs?.currentDate || "" });
+        if (sig === lastPushedRef.current) return;
+        lastPushedRef.current = sig;
+        await publishMapSync({
+          roomId: activeRoomId,
+          regionOwnershipOverrides: overrides,
+          currentDate: gs?.currentDate || "",
+        });
+        mpLog("host pushed mapSync", { count: Object.keys(overrides).length, date: gs?.currentDate });
+      } catch (err) {
+        mpLog("host push error", String(err?.message || err));
+      }
+    };
+    pushSnapshot();
+    return subscribeRuntime("world", (worldState) => { pushSnapshot(worldState); });
   }, [activeRoomId, saved.role]);
 
-  // Guest: automatically apply incoming map ownership changes from host
+  // Guest: automatically apply incoming map ownership changes & date from host (persisted to IndexedDB)
   useEffect(() => {
     const sync = room?.mapSync;
     if (!activeRoomId || saved.role === "host" || !sync?.updatedAt) return;
     if (sync.by === clientId || sync.updatedAt <= lastAppliedSyncRef.current) return;
     lastAppliedSyncRef.current = sync.updatedAt;
-    const current = getRuntimeValue("world");
-    if (current && typeof current === "object") {
-      primeRuntimeValue("world", {
-        ...current,
-        regionOwnershipOverrides: sync.regionOwnershipOverrides || {},
-      });
-    }
+    (async () => {
+      try {
+        if (sync.regionOwnershipOverrides && typeof sync.regionOwnershipOverrides === "object") {
+          const currentWorld = getRuntimeValue("world") || (await readWorldState());
+          if (currentWorld && typeof currentWorld === "object") {
+            const nextWorld = { ...currentWorld, regionOwnershipOverrides: sync.regionOwnershipOverrides };
+            await writeWorldState(nextWorld);
+            primeRuntimeValue("world", nextWorld);
+            mpLog("guest applied mapSync", { count: Object.keys(sync.regionOwnershipOverrides).length });
+          }
+        }
+        if (sync.currentDate) {
+          const currentGame = getRuntimeValue("game") || (await readGameData());
+          if (currentGame && typeof currentGame === "object" && currentGame.currentDate !== sync.currentDate) {
+            const nextGame = { ...currentGame, currentDate: sync.currentDate };
+            await writeGameData(nextGame);
+            primeRuntimeValue("game", nextGame);
+          }
+        }
+      } catch (err) {
+        mpLog("guest apply mapSync error", String(err?.message || err));
+      }
+    })();
   }, [activeRoomId, saved.role, room?.mapSync, clientId]);
 
   const autoEnteredRef = React.useRef(false);
-  // Guest: automatically create/activate a game if fresh browser, then enter map
+  // Guest: automatically create/activate a game with the EXACT chosen country and host map snapshot
   useEffect(() => {
     const req = room?.requests?.[clientId];
     mpLog("autoEnter check", { activeRoomId, isGuestFromUrl, hostId: room?.hostId, clientId, reqStatus: req?.status, reqCountry: req?.country });
@@ -325,17 +354,22 @@ export const MultiplayerOverlay = ({ countryName = "" }) => {
     (async () => {
       try {
         const englishCountry = toEnglishCountryName(req.country) || req.country || "Turkey";
+        const gamePatch = {
+          country: englishCountry,
+          ...(room?.mapSync?.currentDate ? { currentDate: room.mapSync.currentDate } : {}),
+        };
         const lib = getLibraryState();
         mpLog("library state", { hasActiveGame: Boolean(lib?.activeGame), activeId: lib?.activeGame?.id, scenarioCount: lib?.scenarios?.length ?? 0, englishCountry });
         let targetGameId = lib?.activeGame?.id;
         if (!targetGameId) {
           const scenario = lib?.scenarios?.[0];
           if (scenario?.id) {
-            mpLog("createGame start", { scenarioId: scenario.id, country: englishCountry });
+            mpLog("createGame start", { scenarioId: scenario.id, gamePatch });
             const created = await createGame({
               name: `Oda ${activeRoomId}`,
               scenarioId: scenario.id,
-              country: englishCountry,
+              gamePatch,
+              setActive: true,
             });
             targetGameId = created?.id || created?.game?.id;
             mpLog("createGame done", { newId: targetGameId });
@@ -345,20 +379,36 @@ export const MultiplayerOverlay = ({ countryName = "" }) => {
             }
           }
         }
+        // Always enforce chosen country + host date in persisted game JSON (fixes existing saves defaulting to US)
+        try {
+          const currentGame = (await readGameData()) || getRuntimeValue("game") || {};
+          const nextGame = { ...currentGame, country: englishCountry, ...(room?.mapSync?.currentDate ? { currentDate: room.mapSync.currentDate } : {}) };
+          await writeGameData(nextGame);
+          primeRuntimeValue("game", nextGame);
+          mpLog("writeGameData country", englishCountry);
+        } catch (err) {
+          mpLog("writeGameData error", String(err?.message || err));
+        }
         if (targetGameId && englishCountry) {
           try { setOpenGameCountry(targetGameId, englishCountry); mpLog("setOpenGameCountry", englishCountry); } catch { /* ignore */ }
         }
-        const applyHostMap = () => {
+        const applyHostMap = async () => {
           const sync = room?.mapSync;
           if (!sync?.regionOwnershipOverrides) return;
-          const cur = getRuntimeValue("world");
-          if (cur && typeof cur === "object") {
-            primeRuntimeValue("world", { ...cur, regionOwnershipOverrides: sync.regionOwnershipOverrides });
-            mpLog("applyHostMap done", Object.keys(sync.regionOwnershipOverrides).length);
+          try {
+            const cur = (await readWorldState()) || getRuntimeValue("world");
+            if (cur && typeof cur === "object") {
+              const nextWorld = { ...cur, regionOwnershipOverrides: sync.regionOwnershipOverrides };
+              await writeWorldState(nextWorld);
+              primeRuntimeValue("world", nextWorld);
+              mpLog("applyHostMap done", Object.keys(sync.regionOwnershipOverrides).length);
+            }
+          } catch (err) {
+            mpLog("applyHostMap error", String(err?.message || err));
           }
         };
-        applyHostMap();
-        setTimeout(applyHostMap, 1200);
+        await applyHostMap();
+        setTimeout(() => { applyHostMap(); }, 1500);
       } catch (err) {
         mpLog("autoEnter error", String(err?.message || err));
       }
