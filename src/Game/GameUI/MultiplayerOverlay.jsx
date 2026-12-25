@@ -337,6 +337,9 @@ export const MultiplayerOverlay = ({ countryName = "" }) => {
       }
       try { enterGame(); mpLog("enterGame called"); } catch (err) { mpLog("enterGame error", String(err?.message || err)); }
       try { closeMainMenu(); mpLog("closeMainMenu called"); } catch (err) { mpLog("closeMainMenu error", String(err?.message || err)); }
+      setTimeout(() => {
+        try { enterGame(); closeMainMenu(); mpLog("delayed enter+close called"); } catch { /* ignore */ }
+      }, 350);
     })();
   }, [activeRoomId, isGuestFromUrl, room?.hostId, room?.requests, clientId]);
 
@@ -365,6 +368,13 @@ export const MultiplayerOverlay = ({ countryName = "" }) => {
           <div style={{ background: "rgba(13,16,22,0.92)", border: "1px solid rgba(74,222,128,0.45)", borderRadius: "999px", color: "#86efac", fontSize: "0.74rem", fontWeight: 700, padding: "0.35rem 0.85rem", pointerEvents: "none" }}>
             ● Oda: {activeRoomId} · {myRequest.country} (Kabul Edildi)
           </div>
+          <button
+            type="button"
+            onClick={() => { try { enterGame(); closeMainMenu(); } catch { /* ignore */ } }}
+            style={{ background: "#4ade80", border: "none", borderRadius: "999px", color: "#0b140d", cursor: "pointer", fontSize: "0.72rem", fontWeight: 800, padding: "0.35rem 0.75rem" }}
+          >
+            Haritaya Gir
+          </button>
           <button
             type="button"
             onClick={downloadMpLog}
