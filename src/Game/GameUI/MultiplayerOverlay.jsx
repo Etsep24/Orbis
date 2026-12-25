@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from "react";
 import {
   closeRoom,
+  countryNamesMatch,
   createRoom,
   getClientId,
   getRoomIdFromUrl,
@@ -16,7 +17,7 @@ import {
   toEnglishCountryName,
 } from "../../runtime/multiplayer.js";
 import { getRuntimeValue, primeRuntimeValue, subscribeRuntime } from "../../runtime/runtimeStore.js";
-import { readGameData, readWorldState, writeGameData, writeWorldState } from "../../runtime/gameState.js";
+import { readChatsState, readGameData, readWorldState, writeChatsState, writeGameData, writeWorldState } from "../../runtime/gameState.js";
 import { activateGame, createGame, getLibraryState, setOpenGameCountry } from "../../runtime/library.js";
 import { enterGame } from "../../runtime/gameEntry.js";
 import { closeMainMenu } from "./libraryBar.jsx";
@@ -448,6 +449,70 @@ export const MultiplayerOverlay = ({ countryName = "" }) => {
     })();
   }, [activeRoomId, saved.role, room?.mapSync, clientId]);
 
+  const syncedMsgIdsRef = React.useRef(new Set());
+  // Both host & guest: inject incoming player messages straight into the game's REAL diplomacy inbox
+  useEffect(() => {
+    const rawMsgs = room?.messages;
+    if (!activeRoomId || !rawMsgs || typeof rawMsgs !== "object") return;
+    const incoming = Object.values(rawMsgs)
+      .filter((m) => m && m.id && m.fromId !== clientId && !syncedMsgIdsRef.current.has(m.id))
+      .sort((a, b) => (a.sentAt || 0) - (b.sentAt || 0));
+    if (incoming.length === 0) return;
+    incoming.forEach((m) => syncedMsgIdsRef.current.add(m.id));
+    (async () => {
+      try {
+        const currentChats = Array.isArray(getRuntimeValue("chat"))
+          ? [...getRuntimeValue("chat")]
+          : Array.isArray(await readChatsState())
+            ? [...(await readChatsState())]
+            : [];
+        const currentGame = getRuntimeValue("game") || (await readGameData()) || {};
+        let changed = false;
+        for (const m of incoming) {
+          const senderCountry = toEnglishCountryName(m.fromCountry) || m.fromCountry || m.fromName || "Player";
+          let idx = currentChats.findIndex(
+            (c) => Array.isArray(c?.countries) && c.countries.some((ct) => countryNamesMatch(ct?.name, senderCountry)),
+          );
+          if (idx === -1) {
+            currentChats.push({
+              id: `mp_${senderCountry.toLowerCase().replace(/[^a-z0-9]+/g, "_")}`,
+              countries: [{ name: senderCountry }],
+              messages: [],
+            });
+            idx = currentChats.length - 1;
+          }
+          const thread = currentChats[idx];
+          const existing = Array.isArray(thread.messages) ? thread.messages : [];
+          if (!existing.some((x) => x?.id === m.id)) {
+            currentChats[idx] = {
+              ...thread,
+              messages: [
+                ...existing,
+                {
+                  id: m.id,
+                  role: "leader",
+                  speaker: senderCountry,
+                  text: m.text,
+                  time: currentGame?.currentDate || "",
+                },
+              ],
+            };
+            changed = true;
+          }
+        }
+        if (changed) {
+          await writeChatsState(currentChats);
+          primeRuntimeValue("chat", currentChats);
+          if (typeof window !== "undefined") {
+            window.dispatchEvent(new CustomEvent("oh:diplomacy-chats-updated"));
+          }
+        }
+      } catch (err) {
+        mpLog("native chat sync error", String(err?.message || err));
+      }
+    })();
+  }, [activeRoomId, room?.messages, clientId]);
+
   const autoEnteredRef = React.useRef(false);
   // Guest: automatically create/activate a game with the EXACT chosen country and host map snapshot
   useEffect(() => {
@@ -541,46 +606,11 @@ export const MultiplayerOverlay = ({ countryName = "" }) => {
     ? Object.values(room.requests).filter((r) => r && r.status === "pending")
     : [];
 
-  const msgCount = room?.messages ? Object.keys(room.messages).length : 0;
-  const myDisplayName = room?.players?.[clientId]?.name || guestName || (isHost ? "Ev Sahibi" : "Oyuncu");
-  const myDisplayCountry = room?.players?.[clientId]?.country || countryName || "";
-
   // Guest opened ?room=XXXX link
   if (isGuestFromUrl && !isHost) {
     const status = myRequest?.status;
     if (status === "accepted") {
-      return (
-        <>
-          <div style={{ alignItems: "center", bottom: "4.6rem", display: "flex", gap: "0.4rem", left: "50%", position: "fixed", transform: "translateX(-50%)", zIndex: 2147483050 }}>
-            <div style={{ background: "rgba(13,16,22,0.92)", border: "1px solid rgba(74,222,128,0.45)", borderRadius: "999px", color: "#86efac", fontSize: "0.7rem", fontWeight: 700, padding: "0.3rem 0.72rem", pointerEvents: "none", whiteSpace: "nowrap" }}>
-              ● {activeRoomId} · {myRequest.country}
-            </div>
-            <button
-              type="button"
-              onClick={() => setChatOpen(true)}
-              style={{ background: "#233046", border: "1px solid rgba(96,165,250,0.5)", borderRadius: "999px", color: "#dbeafe", cursor: "pointer", fontSize: "0.7rem", fontWeight: 700, padding: "0.3rem 0.72rem", whiteSpace: "nowrap" }}
-            >
-              Mesajlar{msgCount > 0 ? ` (${msgCount})` : ""}
-            </button>
-            <button
-              type="button"
-              onClick={downloadMpLog}
-              style={{ background: "rgba(13,16,22,0.92)", border: "1px solid rgba(230,184,76,0.45)", borderRadius: "999px", color: "#f7ecd0", cursor: "pointer", fontSize: "0.7rem", fontWeight: 700, padding: "0.3rem 0.65rem", whiteSpace: "nowrap" }}
-            >
-              Log
-            </button>
-          </div>
-          <RoomChatDrawer
-            open={chatOpen}
-            onClose={() => setChatOpen(false)}
-            roomId={activeRoomId}
-            room={room}
-            myName={myDisplayName}
-            myCountry={myDisplayCountry}
-            clientId={clientId}
-          />
-        </>
-      );
+      return null;
     }
 
     const takenCountries = new Set(
@@ -759,34 +789,11 @@ export const MultiplayerOverlay = ({ countryName = "" }) => {
   }
 
   return (
-    <>
-      <div style={{ alignItems: "center", bottom: "4.6rem", display: "flex", gap: "0.4rem", left: "50%", position: "fixed", transform: "translateX(-50%)", zIndex: 2147483050 }}>
-        <div style={{ background: "rgba(13,16,22,0.92)", border: "1px solid rgba(230,184,76,0.45)", borderRadius: "999px", color: "#f7ecd0", fontSize: "0.7rem", fontWeight: 700, padding: "0.3rem 0.72rem", pointerEvents: "none", whiteSpace: "nowrap" }}>
-          ● Oda {activeRoomId}
-        </div>
-        <button
-          type="button"
-          onClick={() => setChatOpen(true)}
-          style={{ background: "#233046", border: "1px solid rgba(96,165,250,0.5)", borderRadius: "999px", color: "#dbeafe", cursor: "pointer", fontSize: "0.7rem", fontWeight: 700, padding: "0.3rem 0.72rem", whiteSpace: "nowrap" }}
-        >
-          Mesajlar{msgCount > 0 ? ` (${msgCount})` : ""}
-        </button>
-      </div>
-      <RoomChatDrawer
-        open={chatOpen}
-        onClose={() => setChatOpen(false)}
-        roomId={activeRoomId}
-        room={room}
-        myName={myDisplayName}
-        myCountry={myDisplayCountry}
-        clientId={clientId}
-      />
-      <MultiplayerInvitePanel
-        open={inviteOpen}
-        onClose={() => setInviteOpen(false)}
-        countryName={countryName}
-      />
-    </>
+    <MultiplayerInvitePanel
+      open={inviteOpen}
+      onClose={() => setInviteOpen(false)}
+      countryName={countryName}
+    />
   );
 };
 

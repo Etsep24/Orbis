@@ -1687,16 +1687,14 @@ const ConversationView = ({ chat, playerCountry, gameDate, world = {}, onDelete,
                                 (country?.displayName && countryNamesMatch(p.country, country.displayName))),
                     );
                     if (humanOwner) {
+                        const myRealCountry = playerCountry?.name || playerCountry?.displayName || "";
                         await sendRoomMessage({
                             roomId: mpSession.roomId,
-                            fromName: playerCountry?.name || "Oyuncu",
-                            fromCountry: playerCountry?.name || "",
+                            fromName: myRealCountry || "Oyuncu",
+                            fromCountry: myRealCountry,
                             toCountry: country.name,
                             text: playerMessage,
                         });
-                        if (typeof window !== "undefined") {
-                            window.dispatchEvent(new CustomEvent("orbis:mp-open-chat"));
-                        }
                         return;
                     }
                 } catch { /* fall through to AI only if room check fails */ }
