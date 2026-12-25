@@ -125,12 +125,13 @@ export const MultiplayerInvitePanel = ({ open, onClose, scenarioName = "", count
         scenarioName,
         hostCountry: countryName,
       });
-      const currentGs = getRuntimeValue("gameState");
-      if (currentGs?.regionOwnershipOverrides) {
+      const currentWorld = getRuntimeValue("world");
+      const currentGame = getRuntimeValue("game");
+      if (currentWorld?.regionOwnershipOverrides) {
         publishMapSync({
           roomId: created.roomId,
-          regionOwnershipOverrides: currentGs.regionOwnershipOverrides,
-          currentDate: currentGs?.currentDate || "",
+          regionOwnershipOverrides: currentWorld.regionOwnershipOverrides,
+          currentDate: currentGame?.currentDate || "",
         }).catch(() => {});
       }
       setRoomId(created.roomId);
@@ -283,16 +284,17 @@ export const MultiplayerOverlay = ({ countryName = "" }) => {
   // Host: automatically push map ownership updates whenever AI or player changes territory
   useEffect(() => {
     if (!activeRoomId || saved.role !== "host") return undefined;
-    return subscribeRuntime("gameState", (gs) => {
-      const overrides = gs?.regionOwnershipOverrides;
+    return subscribeRuntime("world", (worldState) => {
+      const overrides = worldState?.regionOwnershipOverrides;
       if (!overrides || typeof overrides !== "object") return;
       const sig = JSON.stringify(overrides);
       if (sig === lastPushedRef.current) return;
       lastPushedRef.current = sig;
+      const currentGame = getRuntimeValue("game");
       publishMapSync({
         roomId: activeRoomId,
         regionOwnershipOverrides: overrides,
-        currentDate: gs?.currentDate || "",
+        currentDate: currentGame?.currentDate || "",
       }).catch(() => {});
     });
   }, [activeRoomId, saved.role]);
@@ -303,9 +305,9 @@ export const MultiplayerOverlay = ({ countryName = "" }) => {
     if (!activeRoomId || saved.role === "host" || !sync?.updatedAt) return;
     if (sync.by === clientId || sync.updatedAt <= lastAppliedSyncRef.current) return;
     lastAppliedSyncRef.current = sync.updatedAt;
-    const current = getRuntimeValue("gameState");
+    const current = getRuntimeValue("world");
     if (current && typeof current === "object") {
-      primeRuntimeValue("gameState", {
+      primeRuntimeValue("world", {
         ...current,
         regionOwnershipOverrides: sync.regionOwnershipOverrides || {},
       });
@@ -349,9 +351,9 @@ export const MultiplayerOverlay = ({ countryName = "" }) => {
         const applyHostMap = () => {
           const sync = room?.mapSync;
           if (!sync?.regionOwnershipOverrides) return;
-          const cur = getRuntimeValue("gameState");
+          const cur = getRuntimeValue("world");
           if (cur && typeof cur === "object") {
-            primeRuntimeValue("gameState", { ...cur, regionOwnershipOverrides: sync.regionOwnershipOverrides });
+            primeRuntimeValue("world", { ...cur, regionOwnershipOverrides: sync.regionOwnershipOverrides });
             mpLog("applyHostMap done", Object.keys(sync.regionOwnershipOverrides).length);
           }
         };
