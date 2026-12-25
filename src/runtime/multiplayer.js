@@ -232,6 +232,20 @@ export const sendRoomMessage = async ({ roomId, fromName, fromCountry, toCountry
   return msg;
 };
 
+export const parseMapSyncOverrides = (sync) => {
+  if (!sync || typeof sync !== "object") return {};
+  if (typeof sync.overridesJson === "string" && sync.overridesJson.trim()) {
+    try {
+      const parsed = JSON.parse(sync.overridesJson);
+      if (parsed && typeof parsed === "object") return parsed;
+    } catch { /* ignore */ }
+  }
+  if (sync.regionOwnershipOverrides && typeof sync.regionOwnershipOverrides === "object") {
+    return sync.regionOwnershipOverrides;
+  }
+  return {};
+};
+
 export const publishMapSync = async ({ roomId, regionOwnershipOverrides = {}, currentDate = "", lastAction = "" }) => {
   if (!roomId) return null;
   const payload = {
@@ -239,7 +253,9 @@ export const publishMapSync = async ({ roomId, regionOwnershipOverrides = {}, cu
     by: getClientId(),
     currentDate: String(currentDate || ""),
     lastAction: String(lastAction || "").slice(0, 200),
-    regionOwnershipOverrides: regionOwnershipOverrides || {},
+    // Store as JSON string because Firebase RTDB forbids '.' inside object keys (e.g. "TUR.1_1").
+    overridesJson: JSON.stringify(regionOwnershipOverrides || {}),
+    overrideCount: Object.keys(regionOwnershipOverrides || {}).length,
   };
   await fbFetch(roomPath(roomId, "mapSync"), {
     method: "PUT",

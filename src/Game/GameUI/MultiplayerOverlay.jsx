@@ -6,6 +6,7 @@ import {
   getRoomIdFromUrl,
   getSavedSession,
   getShareLink,
+  parseMapSyncOverrides,
   publishMapSync,
   requestJoinRoom,
   respondJoinRequest,
@@ -242,6 +243,105 @@ export const MultiplayerInvitePanel = ({ open, onClose, scenarioName = "", count
   );
 };
 
+const RoomChatDrawer = ({ open, onClose, roomId, room, myName, myCountry, clientId }) => {
+  const [draft, setDraft] = useState("");
+  const [sending, setSending] = useState(false);
+  const endRef = React.useRef(null);
+
+  const messages = useMemo(() => {
+    const raw = room?.messages ? Object.values(room.messages) : [];
+    return raw.filter(Boolean).sort((a, b) => (a.sentAt || 0) - (b.sentAt || 0));
+  }, [room?.messages]);
+
+  useEffect(() => {
+    if (open && endRef.current) {
+      endRef.current.scrollIntoView({ behavior: "smooth" });
+    }
+  }, [open, messages.length]);
+
+  if (!open || !roomId) return null;
+
+  const handleSend = async (e) => {
+    e.preventDefault();
+    const text = draft.trim();
+    if (!text || sending) return;
+    setSending(true);
+    try {
+      await sendRoomMessage({
+        roomId,
+        fromName: myName || "Oyuncu",
+        fromCountry: myCountry || "",
+        toCountry: "ALL",
+        text,
+      });
+      setDraft("");
+    } catch { /* ignore */ }
+    finally { setSending(false); }
+  };
+
+  return (
+    <div style={{ alignItems: "flex-end", background: "rgba(7,9,13,0.62)", backdropFilter: "blur(4px)", display: "flex", inset: 0, justifyContent: "flex-end", padding: "1rem", position: "fixed", zIndex: 2147483160 }}>
+      <div style={{ ...cardStyle, display: "flex", flexDirection: "column", height: "min(520px, calc(100vh - 2rem))", maxWidth: "400px", padding: "0.9rem 1rem" }}>
+        <div style={{ alignItems: "center", borderBottom: "1px solid rgba(255,255,255,0.1)", display: "flex", justifyContent: "space-between", paddingBottom: "0.6rem" }}>
+          <div>
+            <div style={{ color: "#e6b84c", fontSize: "0.64rem", fontWeight: 800, letterSpacing: "0.18em", textTransform: "uppercase" }}>
+              ODA {roomId} · CANLI MESAJLAR
+            </div>
+            <div style={{ fontSize: "0.95rem", fontWeight: 800, marginTop: "0.1rem" }}>
+              Oyuncular Arası Sohbet
+            </div>
+          </div>
+          <button type="button" onClick={onClose} style={{ ...btnGhost, padding: "0.3rem 0.6rem" }}>✕</button>
+        </div>
+
+        <div style={{ display: "flex", flex: 1, flexDirection: "column", gap: "0.5rem", margin: "0.7rem 0", overflowY: "auto", paddingRight: "0.2rem" }}>
+          {messages.length === 0 ? (
+            <div style={{ color: "rgba(244,245,247,0.45)", fontSize: "0.84rem", margin: "auto", textAlign: "center" }}>
+              Henüz mesaj yok. Odadaki arkadaşlarına buradan yazabilirsin.
+            </div>
+          ) : messages.map((m) => {
+            const mine = m.fromId === clientId;
+            return (
+              <div
+                key={m.id}
+                style={{
+                  alignSelf: mine ? "flex-end" : "flex-start",
+                  background: mine ? "#233046" : "rgba(255,255,255,0.07)",
+                  border: mine ? "1px solid rgba(96,165,250,0.35)" : "1px solid rgba(255,255,255,0.1)",
+                  borderRadius: "12px",
+                  maxWidth: "85%",
+                  padding: "0.5rem 0.7rem",
+                }}
+              >
+                <div style={{ color: mine ? "#93c5fd" : "#e6b84c", fontSize: "0.68rem", fontWeight: 700, marginBottom: "0.15rem" }}>
+                  {m.fromName}{m.fromCountry ? ` · ${m.fromCountry}` : ""}
+                </div>
+                <div style={{ color: "#f4f5f7", fontSize: "0.84rem", lineHeight: 1.4, wordBreak: "break-word" }}>
+                  {m.text}
+                </div>
+              </div>
+            );
+          })}
+          <div ref={endRef} />
+        </div>
+
+        <form onSubmit={handleSend} style={{ display: "flex", gap: "0.45rem" }}>
+          <input
+            type="text"
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            placeholder="Mesaj yaz…"
+            style={{ ...inputStyle, flex: 1, fontSize: "0.85rem", padding: "0.55rem 0.75rem" }}
+          />
+          <button type="submit" disabled={sending || !draft.trim()} style={{ ...btnPrimary, flexShrink: 0, opacity: sending || !draft.trim() ? 0.55 : 1, padding: "0.55rem 0.85rem" }}>
+            Gönder
+          </button>
+        </form>
+      </div>
+    </div>
+  );
+};
+
 export const MultiplayerOverlay = ({ countryName = "" }) => {
   const urlRoomId = useMemo(() => getRoomIdFromUrl(), []);
   const [saved, setSaved] = useState(() => getSavedSession());
@@ -253,6 +353,7 @@ export const MultiplayerOverlay = ({ countryName = "" }) => {
   const [selectedCountry, setSelectedCountry] = useState(countryName || "Türkiye");
   const [guestSubmitted, setGuestSubmitted] = useState(false);
   const [inviteOpen, setInviteOpen] = useState(false);
+  const [chatOpen, setChatOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
@@ -260,6 +361,7 @@ export const MultiplayerOverlay = ({ countryName = "" }) => {
 
   useEffect(() => {
     const open = () => setInviteOpen(true);
+    const openChat = () => setChatOpen(true);
     const onSession = (e) => {
       setSaved({
         roomId: e?.detail?.roomId ?? getSavedSession().roomId,
@@ -267,9 +369,11 @@ export const MultiplayerOverlay = ({ countryName = "" }) => {
       });
     };
     window.addEventListener("orbis:open-invite", open);
+    window.addEventListener("orbis:mp-open-chat", openChat);
     window.addEventListener("orbis:mp-session", onSession);
     return () => {
       window.removeEventListener("orbis:open-invite", open);
+      window.removeEventListener("orbis:mp-open-chat", openChat);
       window.removeEventListener("orbis:mp-session", onSession);
     };
   }, []);
@@ -320,13 +424,14 @@ export const MultiplayerOverlay = ({ countryName = "" }) => {
     lastAppliedSyncRef.current = sync.updatedAt;
     (async () => {
       try {
-        if (sync.regionOwnershipOverrides && typeof sync.regionOwnershipOverrides === "object") {
+        const overrides = parseMapSyncOverrides(sync);
+        if (overrides && Object.keys(overrides).length > 0) {
           const currentWorld = getRuntimeValue("world") || (await readWorldState());
           if (currentWorld && typeof currentWorld === "object") {
-            const nextWorld = { ...currentWorld, regionOwnershipOverrides: sync.regionOwnershipOverrides };
+            const nextWorld = { ...currentWorld, regionOwnershipOverrides: overrides };
             await writeWorldState(nextWorld);
             primeRuntimeValue("world", nextWorld);
-            mpLog("guest applied mapSync", { count: Object.keys(sync.regionOwnershipOverrides).length });
+            mpLog("guest applied mapSync", { count: Object.keys(overrides).length });
           }
         }
         if (sync.currentDate) {
@@ -393,15 +498,15 @@ export const MultiplayerOverlay = ({ countryName = "" }) => {
           try { setOpenGameCountry(targetGameId, englishCountry); mpLog("setOpenGameCountry", englishCountry); } catch { /* ignore */ }
         }
         const applyHostMap = async () => {
-          const sync = room?.mapSync;
-          if (!sync?.regionOwnershipOverrides) return;
+          const overrides = parseMapSyncOverrides(room?.mapSync);
+          if (!overrides || Object.keys(overrides).length === 0) return;
           try {
             const cur = (await readWorldState()) || getRuntimeValue("world");
             if (cur && typeof cur === "object") {
-              const nextWorld = { ...cur, regionOwnershipOverrides: sync.regionOwnershipOverrides };
+              const nextWorld = { ...cur, regionOwnershipOverrides: overrides };
               await writeWorldState(nextWorld);
               primeRuntimeValue("world", nextWorld);
-              mpLog("applyHostMap done", Object.keys(sync.regionOwnershipOverrides).length);
+              mpLog("applyHostMap done", Object.keys(overrides).length);
             }
           } catch (err) {
             mpLog("applyHostMap error", String(err?.message || err));
@@ -436,30 +541,45 @@ export const MultiplayerOverlay = ({ countryName = "" }) => {
     ? Object.values(room.requests).filter((r) => r && r.status === "pending")
     : [];
 
+  const msgCount = room?.messages ? Object.keys(room.messages).length : 0;
+  const myDisplayName = room?.players?.[clientId]?.name || guestName || (isHost ? "Ev Sahibi" : "Oyuncu");
+  const myDisplayCountry = room?.players?.[clientId]?.country || countryName || "";
+
   // Guest opened ?room=XXXX link
   if (isGuestFromUrl && !isHost) {
     const status = myRequest?.status;
     if (status === "accepted") {
       return (
-        <div style={{ alignItems: "center", bottom: "1rem", display: "flex", gap: "0.45rem", left: "50%", position: "fixed", transform: "translateX(-50%)", zIndex: 2147483050 }}>
-          <div style={{ background: "rgba(13,16,22,0.92)", border: "1px solid rgba(74,222,128,0.45)", borderRadius: "999px", color: "#86efac", fontSize: "0.74rem", fontWeight: 700, padding: "0.35rem 0.85rem", pointerEvents: "none" }}>
-            ● Oda: {activeRoomId} · {myRequest.country} (Kabul Edildi)
+        <>
+          <div style={{ alignItems: "center", bottom: "4.6rem", display: "flex", gap: "0.4rem", left: "50%", position: "fixed", transform: "translateX(-50%)", zIndex: 2147483050 }}>
+            <div style={{ background: "rgba(13,16,22,0.92)", border: "1px solid rgba(74,222,128,0.45)", borderRadius: "999px", color: "#86efac", fontSize: "0.7rem", fontWeight: 700, padding: "0.3rem 0.72rem", pointerEvents: "none", whiteSpace: "nowrap" }}>
+              ● {activeRoomId} · {myRequest.country}
+            </div>
+            <button
+              type="button"
+              onClick={() => setChatOpen(true)}
+              style={{ background: "#233046", border: "1px solid rgba(96,165,250,0.5)", borderRadius: "999px", color: "#dbeafe", cursor: "pointer", fontSize: "0.7rem", fontWeight: 700, padding: "0.3rem 0.72rem", whiteSpace: "nowrap" }}
+            >
+              Mesajlar{msgCount > 0 ? ` (${msgCount})` : ""}
+            </button>
+            <button
+              type="button"
+              onClick={downloadMpLog}
+              style={{ background: "rgba(13,16,22,0.92)", border: "1px solid rgba(230,184,76,0.45)", borderRadius: "999px", color: "#f7ecd0", cursor: "pointer", fontSize: "0.7rem", fontWeight: 700, padding: "0.3rem 0.65rem", whiteSpace: "nowrap" }}
+            >
+              Log
+            </button>
           </div>
-          <button
-            type="button"
-            onClick={() => { try { enterGame(); closeMainMenu(); } catch { /* ignore */ } }}
-            style={{ background: "#4ade80", border: "none", borderRadius: "999px", color: "#0b140d", cursor: "pointer", fontSize: "0.72rem", fontWeight: 800, padding: "0.35rem 0.75rem" }}
-          >
-            Haritaya Gir
-          </button>
-          <button
-            type="button"
-            onClick={downloadMpLog}
-            style={{ background: "rgba(13,16,22,0.92)", border: "1px solid rgba(230,184,76,0.55)", borderRadius: "999px", color: "#f7ecd0", cursor: "pointer", fontSize: "0.72rem", fontWeight: 700, padding: "0.35rem 0.7rem" }}
-          >
-            Log İndir
-          </button>
-        </div>
+          <RoomChatDrawer
+            open={chatOpen}
+            onClose={() => setChatOpen(false)}
+            roomId={activeRoomId}
+            room={room}
+            myName={myDisplayName}
+            myCountry={myDisplayCountry}
+            clientId={clientId}
+          />
+        </>
       );
     }
 
@@ -639,11 +759,34 @@ export const MultiplayerOverlay = ({ countryName = "" }) => {
   }
 
   return (
-    <MultiplayerInvitePanel
-      open={inviteOpen}
-      onClose={() => setInviteOpen(false)}
-      countryName={countryName}
-    />
+    <>
+      <div style={{ alignItems: "center", bottom: "4.6rem", display: "flex", gap: "0.4rem", left: "50%", position: "fixed", transform: "translateX(-50%)", zIndex: 2147483050 }}>
+        <div style={{ background: "rgba(13,16,22,0.92)", border: "1px solid rgba(230,184,76,0.45)", borderRadius: "999px", color: "#f7ecd0", fontSize: "0.7rem", fontWeight: 700, padding: "0.3rem 0.72rem", pointerEvents: "none", whiteSpace: "nowrap" }}>
+          ● Oda {activeRoomId}
+        </div>
+        <button
+          type="button"
+          onClick={() => setChatOpen(true)}
+          style={{ background: "#233046", border: "1px solid rgba(96,165,250,0.5)", borderRadius: "999px", color: "#dbeafe", cursor: "pointer", fontSize: "0.7rem", fontWeight: 700, padding: "0.3rem 0.72rem", whiteSpace: "nowrap" }}
+        >
+          Mesajlar{msgCount > 0 ? ` (${msgCount})` : ""}
+        </button>
+      </div>
+      <RoomChatDrawer
+        open={chatOpen}
+        onClose={() => setChatOpen(false)}
+        roomId={activeRoomId}
+        room={room}
+        myName={myDisplayName}
+        myCountry={myDisplayCountry}
+        clientId={clientId}
+      />
+      <MultiplayerInvitePanel
+        open={inviteOpen}
+        onClose={() => setInviteOpen(false)}
+        countryName={countryName}
+      />
+    </>
   );
 };
 
