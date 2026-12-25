@@ -16,6 +16,7 @@ import {
 import { getRuntimeValue, primeRuntimeValue, subscribeRuntime } from "../../runtime/runtimeStore.js";
 import { activateGame, createGame, getLibraryState } from "../../runtime/library.js";
 import { enterGame } from "../../runtime/gameEntry.js";
+import { closeMainMenu } from "./libraryBar.jsx";
 import { copyToClipboard } from "../../runtime/clipboard.js";
 
 const POPULAR_REGIONS = [
@@ -303,6 +304,7 @@ export const MultiplayerOverlay = ({ countryName = "" }) => {
         }
       } catch { /* ignore and still try entering */ }
       try { enterGame(); } catch { /* ignore */ }
+      try { closeMainMenu(); } catch { /* ignore */ }
     })();
   }, [activeRoomId, isGuestFromUrl, room?.hostId, room?.requests, clientId]);
 

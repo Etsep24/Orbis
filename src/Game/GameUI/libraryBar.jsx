@@ -166,6 +166,11 @@ const subscribeMainMenu = (listener) => {
   return () => mainMenuListeners.delete(listener);
 };
 export const useMainMenuOpen = () => useSyncExternalStore(subscribeMainMenu, isMainMenuOpen, isMainMenuOpen);
+export const closeMainMenu = () => {
+  if (!menuOpenDefault) return;
+  menuOpenDefault = false;
+  for (const listener of [...mainMenuListeners]) listener();
+};
 // What a flow that activated a game still owes the player once the UI has
 // remounted around that game: offer the Apply & Play country picker, or open
 // its editor to say why the rest of the setup failed (runtime/afterActivation.js).
