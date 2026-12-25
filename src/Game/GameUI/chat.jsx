@@ -7,7 +7,7 @@ import { useBackToClose } from "../../runtime/backToClose.js";
 import { dedupeByName, landHolderNames, pickableCountries } from "../../runtime/countryList.js";
 import ReactDOM from "react-dom";
 import { IconBell, IconClose, IconMessage, IconVolumeOff, IconVolumeOn } from "./Icons.jsx";
-import { fetchRoom, getSavedSession, sendRoomMessage } from "../../runtime/multiplayer.js";
+import { countryNamesMatch, fetchRoom, getSavedSession, sendRoomMessage } from "../../runtime/multiplayer.js";
 import { UNRECOGNIZED_REPLY, isBlockedActionText } from "../../runtime/actionFilter.js";
 import { sendDiplomaticMessage, startDiplomaticChat, loadDiplomaticHistory } from "../AI/main.jsx";
 import { answerPeaceInChat, checkDemandReply, ensureCountryAssessed, processPendingEventOutreach, runChatActionBatch } from "../AI/gameplayLazy.js";
@@ -1680,9 +1680,11 @@ const ConversationView = ({ chat, playerCountry, gameDate, world = {}, onDelete,
             if (mpSession?.roomId) {
                 try {
                     const room = await fetchRoom(mpSession.roomId);
-                    const targetKey = String(country?.name || "").trim().toLowerCase();
                     const humanOwner = Object.values(room?.players || {}).find(
-                        (p) => p?.country && String(p.country).trim().toLowerCase() === targetKey,
+                        (p) =>
+                            p?.country &&
+                            (countryNamesMatch(p.country, country?.name) ||
+                                (country?.displayName && countryNamesMatch(p.country, country.displayName))),
                     );
                     if (humanOwner) {
                         await sendRoomMessage({

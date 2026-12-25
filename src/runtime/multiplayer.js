@@ -15,6 +15,54 @@ const ROOM_KEY = "orbis:mp:room";
 const ROLE_KEY = "orbis:mp:role";
 const CLIENT_ID_KEY = "orbis:mp:clientId";
 
+const COUNTRY_ALIASES = {
+  turkiye: "turkey",
+  "türkiye": "turkey",
+  almanya: "germany",
+  fransa: "france",
+  ingiltere: "united kingdom",
+  "birlesik krallik": "united kingdom",
+  italya: "italy",
+  ispanya: "spain",
+  rusya: "russia",
+  abd: "united states",
+  amerika: "united states",
+  "amerika birlesik devletleri": "united states",
+  cin: "china",
+  "çin": "china",
+  japonya: "japan",
+  brezilya: "brazil",
+  misir: "egypt",
+  "mısır": "egypt",
+  iran: "iran",
+  yunanistan: "greece",
+  polonya: "poland",
+  ukrayna: "ukraine",
+  hindistan: "india",
+  "suudi arabistan": "saudi arabia",
+  "guney kore": "south korea",
+  "güney kore": "south korea",
+  kanada: "canada",
+  azerbaycan: "azerbaijan",
+  israil: "israel",
+  suriye: "syria",
+  irak: "iraq",
+};
+
+export const normalizeCountryKey = (name) => {
+  const raw = String(name || "")
+    .trim()
+    .toLocaleLowerCase("tr-TR")
+    .normalize("NFKC");
+  return COUNTRY_ALIASES[raw] || raw;
+};
+
+export const countryNamesMatch = (a, b) => {
+  const ka = normalizeCountryKey(a);
+  const kb = normalizeCountryKey(b);
+  return Boolean(ka && kb && ka === kb);
+};
+
 export const getClientId = () => {
   try {
     let id = localStorage.getItem(CLIENT_ID_KEY);
