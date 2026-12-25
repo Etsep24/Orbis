@@ -22,12 +22,14 @@ const COUNTRY_ALIASES = {
   fransa: "france",
   ingiltere: "united kingdom",
   "birlesik krallik": "united kingdom",
+  "birleşik krallık": "united kingdom",
   italya: "italy",
   ispanya: "spain",
   rusya: "russia",
   abd: "united states",
   amerika: "united states",
   "amerika birlesik devletleri": "united states",
+  "amerika birleşik devletleri": "united states",
   cin: "china",
   "çin": "china",
   japonya: "japan",
@@ -55,6 +57,12 @@ export const normalizeCountryKey = (name) => {
     .toLocaleLowerCase("tr-TR")
     .normalize("NFKC");
   return COUNTRY_ALIASES[raw] || raw;
+};
+
+export const toEnglishCountryName = (name) => {
+  const key = normalizeCountryKey(name);
+  if (!key) return "";
+  return key.replace(/\b\w/g, (c) => c.toUpperCase());
 };
 
 export const countryNamesMatch = (a, b) => {

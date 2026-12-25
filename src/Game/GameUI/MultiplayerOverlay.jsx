@@ -12,9 +12,10 @@ import {
   saveSession,
   sendRoomMessage,
   subscribeRoom,
+  toEnglishCountryName,
 } from "../../runtime/multiplayer.js";
 import { getRuntimeValue, primeRuntimeValue, subscribeRuntime } from "../../runtime/runtimeStore.js";
-import { activateGame, createGame, getLibraryState } from "../../runtime/library.js";
+import { activateGame, createGame, getLibraryState, setOpenGameCountry } from "../../runtime/library.js";
 import { enterGame } from "../../runtime/gameEntry.js";
 import { closeMainMenu } from "./libraryBar.jsx";
 import { copyToClipboard } from "../../runtime/clipboard.js";
@@ -124,6 +125,14 @@ export const MultiplayerInvitePanel = ({ open, onClose, scenarioName = "", count
         scenarioName,
         hostCountry: countryName,
       });
+      const currentGs = getRuntimeValue("gameState");
+      if (currentGs?.regionOwnershipOverrides) {
+        publishMapSync({
+          roomId: created.roomId,
+          regionOwnershipOverrides: currentGs.regionOwnershipOverrides,
+          currentDate: currentGs?.currentDate || "",
+        }).catch(() => {});
+      }
       setRoomId(created.roomId);
       setRoom(created);
     } catch (err) {
@@ -313,25 +322,41 @@ export const MultiplayerOverlay = ({ countryName = "" }) => {
     autoEnteredRef.current = true;
     (async () => {
       try {
+        const englishCountry = toEnglishCountryName(req.country) || req.country || "Turkey";
         const lib = getLibraryState();
-        mpLog("library state", { hasActiveGame: Boolean(lib?.activeGame), activeId: lib?.activeGame?.id, scenarioCount: lib?.scenarios?.length ?? 0 });
-        if (!lib?.activeGame) {
+        mpLog("library state", { hasActiveGame: Boolean(lib?.activeGame), activeId: lib?.activeGame?.id, scenarioCount: lib?.scenarios?.length ?? 0, englishCountry });
+        let targetGameId = lib?.activeGame?.id;
+        if (!targetGameId) {
           const scenario = lib?.scenarios?.[0];
           if (scenario?.id) {
-            mpLog("createGame start", { scenarioId: scenario.id, country: req.country });
+            mpLog("createGame start", { scenarioId: scenario.id, country: englishCountry });
             const created = await createGame({
               name: `Oda ${activeRoomId}`,
               scenarioId: scenario.id,
-              country: req.country || "Türkiye",
+              country: englishCountry,
             });
-            const newId = created?.id || created?.game?.id;
-            mpLog("createGame done", { newId });
-            if (newId) {
-              await activateGame(newId);
-              mpLog("activateGame done", { newId });
+            targetGameId = created?.id || created?.game?.id;
+            mpLog("createGame done", { newId: targetGameId });
+            if (targetGameId) {
+              await activateGame(targetGameId);
+              mpLog("activateGame done", { newId: targetGameId });
             }
           }
         }
+        if (targetGameId && englishCountry) {
+          try { setOpenGameCountry(targetGameId, englishCountry); mpLog("setOpenGameCountry", englishCountry); } catch { /* ignore */ }
+        }
+        const applyHostMap = () => {
+          const sync = room?.mapSync;
+          if (!sync?.regionOwnershipOverrides) return;
+          const cur = getRuntimeValue("gameState");
+          if (cur && typeof cur === "object") {
+            primeRuntimeValue("gameState", { ...cur, regionOwnershipOverrides: sync.regionOwnershipOverrides });
+            mpLog("applyHostMap done", Object.keys(sync.regionOwnershipOverrides).length);
+          }
+        };
+        applyHostMap();
+        setTimeout(applyHostMap, 1200);
       } catch (err) {
         mpLog("autoEnter error", String(err?.message || err));
       }

@@ -1694,17 +1694,9 @@ const ConversationView = ({ chat, playerCountry, gameDate, world = {}, onDelete,
                             toCountry: country.name,
                             text: playerMessage,
                         });
-                        const noticeMsg = {
-                            id: newThreadId("msg"),
-                            role: "leader",
-                            speaker: country.name,
-                            code: country.code,
-                            text: `📡 [Gerçek Oyuncu: ${humanOwner.name}] Mesajınız yapay zekâya gitmedi; doğrudan oyuncunun mesaj kutusuna iletildi.`,
-                            time: gameDate,
-                        };
-                        const next = [...messagesRef.current, noticeMsg];
-                        messagesRef.current = next;
-                        setMessages(next);
+                        if (typeof window !== "undefined") {
+                            window.dispatchEvent(new CustomEvent("orbis:mp-open-chat"));
+                        }
                         return;
                     }
                 } catch { /* fall through to AI only if room check fails */ }
