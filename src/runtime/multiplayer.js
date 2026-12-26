@@ -246,12 +246,15 @@ export const parseMapSyncOverrides = (sync) => {
   return {};
 };
 
-export const publishMapSync = async ({ roomId, regionOwnershipOverrides = {}, currentDate = "", lastAction = "" }) => {
+export const publishMapSync = async ({ roomId, regionOwnershipOverrides = {}, gameDate = "", currentDate = "", round = null, lastAction = "" }) => {
   if (!roomId) return null;
+  const resolvedDate = String(gameDate || currentDate || "");
   const payload = {
     updatedAt: Date.now(),
     by: getClientId(),
-    currentDate: String(currentDate || ""),
+    gameDate: resolvedDate,
+    currentDate: resolvedDate,
+    round: Number.isFinite(Number(round)) && Number(round) > 0 ? Math.trunc(Number(round)) : null,
     lastAction: String(lastAction || "").slice(0, 200),
     // Store as JSON string because Firebase RTDB forbids '.' inside object keys (e.g. "TUR.1_1").
     overridesJson: JSON.stringify(regionOwnershipOverrides || {}),
@@ -262,6 +265,30 @@ export const publishMapSync = async ({ roomId, regionOwnershipOverrides = {}, cu
     body: JSON.stringify(payload),
   });
   return payload;
+};
+
+export const setTurnReady = async ({ roomId, days = 1, mode = "jump", country = "" }) => {
+  if (!roomId) return null;
+  const clientId = getClientId();
+  const payload = {
+    id: clientId,
+    days: Number(days) || 1,
+    mode: String(mode || "jump"),
+    country: String(country || ""),
+    readyAt: Date.now(),
+  };
+  await fbFetch(roomPath(roomId, `turnReady/${clientId}`), {
+    method: "PUT",
+    body: JSON.stringify(payload),
+  });
+  return payload;
+};
+
+export const clearTurnReady = async (roomId) => {
+  if (!roomId) return;
+  try {
+    await fbFetch(roomPath(roomId, "turnReady"), { method: "DELETE" });
+  } catch { /* ignore */ }
 };
 
 export const closeRoom = async (roomId) => {

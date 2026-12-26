@@ -1,6 +1,7 @@
 /*! Open Historia — portions (defensive date rendering) © 2026 Nicholas Krol, AGPL-3.0-or-later (see LICENSE). */
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { APP_HEIGHT, SAFE_BOTTOM, SAFE_LEFT, SAFE_RIGHT, useTouchPrimary } from "../../runtime/mobileUi.js";
+import { fetchRoom, getSavedSession, setTurnReady } from "../../runtime/multiplayer.js";
 import dayjs from "dayjs";
 import advancedFormat from "dayjs/plugin/advancedFormat";
 import {
@@ -2769,13 +2770,30 @@ const DateWidget = ({
 
     // retryDirective: a whole skip run again from a turn held on the player's
     // events, telling the model what failed the first time.
-    const runJump = async (days, mode = "jump", { retryDirective = "" } = {}) => {
+    const runJumpRef = React.useRef(null);
+    const runJump = async (days, mode = "jump", { retryDirective = "", bypassMpGate = false } = {}) => {
         // A held turn's retry holds the controller too: a skip started under it
         // would run a second turn from the same pre-jump world, and the later
         // write would replace the earlier. The panel greys the buttons out
         // (`busy`); this is the backstop behind them.
         if (!gameData || days == null || isLoading || jumpAbortRef.current) {
             return;
+        }
+        // In an active online room (2+ players), require ALL players to press Advance Turn.
+        // Once everyone is ready, the HOST runs the single AI turn using the host's own API key
+        // and syncs the updated map + gameDate + round to every guest (key is never shared!).
+        if (!bypassMpGate) {
+            const mp = getSavedSession();
+            if (mp?.roomId) {
+                try {
+                    const room = await fetchRoom(mp.roomId);
+                    const playerIds = Object.keys(room?.players || {});
+                    if (playerIds.length >= 2) {
+                        await setTurnReady({ roomId: mp.roomId, days, mode, country: gameData?.country || "" });
+                        return;
+                    }
+                } catch { /* fall through if room unreachable */ }
+            }
         }
         // What was being thought through ahead of time stops: the skip fights its own period now, and has whatever of
         // it was already thought through (AI/frontPrethink.js). Its length is the next one's to think through.
@@ -2958,6 +2976,16 @@ const DateWidget = ({
             setModeSuggestion(getStructuredModeSuggestion());
         }
     };
+    runJumpRef.current = runJump;
+    useEffect(() => {
+        const onExecute = (event) => {
+            const days = Number(event?.detail?.days) || 1;
+            const mode = event?.detail?.mode || "jump";
+            if (runJumpRef.current) runJumpRef.current(days, mode, { bypassMpGate: true });
+        };
+        window.addEventListener("orbis:mp-execute-turn", onExecute);
+        return () => window.removeEventListener("orbis:mp-execute-turn", onExecute);
+    }, []);
 
     // Only refs inside, so one function for the life of the widget: the Cancel
     // buttons and the listener below share it.

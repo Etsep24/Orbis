@@ -446,8 +446,8 @@ const ScenarioDetail = ({ post, busy, onImport, onPlay, onBack, notice, error, t
 
     <div style={{ alignItems: "center", display: "flex", flexWrap: "wrap", gap: "1.1rem", marginBottom: "0.55rem" }}>
       {post.installs != null && <span style={detailStat}>⬇ {post.installs} imported</span>}
-      <a href={post.url} target="_blank" rel="noopener noreferrer" title="Like this scenario on its GitHub post" style={{ ...detailStat, textDecoration: "none" }}>👍 {post.upvotes} liked</a>
-      <a href={post.url} target="_blank" rel="noopener noreferrer" title="Comment on its GitHub post" style={{ ...detailStat, textDecoration: "none" }}>💬 {post.comments} comments</a>
+      <span style={{ ...detailStat, cursor: "default" }}>👍 {post.upvotes} liked</span>
+      <span style={{ ...detailStat, cursor: "default" }}>💬 {post.comments} comments</span>
     </div>
     {/* The languages it ships its own text in (its language packs), each in
         its own name. */}
@@ -985,9 +985,6 @@ const CommunityPanel = ({ fullPage = false, onPlay }) => {
             >
               ⬆ Publish to Hub
             </button>
-            <a href={HUB_URL} target="_blank" rel="noopener noreferrer" className="oh-tap-row" style={touchFit({ ...pillButton, textDecoration: "none" }, touch)}>
-              Open Hub ↗
-            </a>
             </div>
           </div>
 

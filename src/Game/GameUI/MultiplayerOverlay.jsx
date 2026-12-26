@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from "react";
 import {
+  clearTurnReady,
   closeRoom,
   countryNamesMatch,
   createRoom,
@@ -132,12 +133,15 @@ export const MultiplayerInvitePanel = ({ open, onClose, scenarioName = "", count
         const currentWorld = getRuntimeValue("world") || (await readWorldState());
         const currentGame = getRuntimeValue("game") || (await readGameData());
         const overrides = currentWorld?.regionOwnershipOverrides || {};
+        const hostDate = currentGame?.gameDate || "";
+        const hostRound = currentGame?.round || 1;
         await publishMapSync({
           roomId: created.roomId,
           regionOwnershipOverrides: overrides,
-          currentDate: currentGame?.currentDate || "",
+          gameDate: hostDate,
+          round: hostRound,
         });
-        mpLog("initial mapSync pushed", { count: Object.keys(overrides).length, date: currentGame?.currentDate });
+        mpLog("initial mapSync pushed", { count: Object.keys(overrides).length, gameDate: hostDate, round: hostRound });
       } catch (syncErr) {
         mpLog("initial mapSync error", String(syncErr?.message || syncErr));
       }
@@ -391,33 +395,40 @@ export const MultiplayerOverlay = ({ countryName = "" }) => {
   const lastPushedRef = React.useRef("");
   const lastAppliedSyncRef = React.useRef(0);
 
-  // Host: automatically push map ownership updates whenever AI or player changes territory (plus once on mount)
+  // Host: automatically push map ownership, gameDate, and round whenever AI or player changes them
   useEffect(() => {
     if (!activeRoomId || saved.role !== "host") return undefined;
-    const pushSnapshot = async (worldState) => {
+    const pushSnapshot = async (worldState, gameState) => {
       try {
         const ws = worldState || getRuntimeValue("world") || (await readWorldState());
-        const overrides = ws?.regionOwnershipOverrides;
-        if (!overrides || typeof overrides !== "object") return;
-        const gs = getRuntimeValue("game") || (await readGameData());
-        const sig = JSON.stringify({ o: overrides, d: gs?.currentDate || "" });
+        const overrides = ws?.regionOwnershipOverrides || {};
+        const gs = gameState || getRuntimeValue("game") || (await readGameData());
+        const hostDate = gs?.gameDate || "";
+        const hostRound = gs?.round || 1;
+        const sig = JSON.stringify({ o: overrides, d: hostDate, r: hostRound });
         if (sig === lastPushedRef.current) return;
         lastPushedRef.current = sig;
         await publishMapSync({
           roomId: activeRoomId,
           regionOwnershipOverrides: overrides,
-          currentDate: gs?.currentDate || "",
+          gameDate: hostDate,
+          round: hostRound,
         });
-        mpLog("host pushed mapSync", { count: Object.keys(overrides).length, date: gs?.currentDate });
+        mpLog("host pushed mapSync", { count: Object.keys(overrides).length, gameDate: hostDate, round: hostRound });
       } catch (err) {
         mpLog("host push error", String(err?.message || err));
       }
     };
     pushSnapshot();
-    return subscribeRuntime("world", (worldState) => { pushSnapshot(worldState); });
+    const unsubWorld = subscribeRuntime("world", (ws) => { pushSnapshot(ws, null); });
+    const unsubGame = subscribeRuntime("game", (gs) => { pushSnapshot(null, gs); });
+    return () => {
+      unsubWorld();
+      unsubGame();
+    };
   }, [activeRoomId, saved.role]);
 
-  // Guest: automatically apply incoming map ownership changes & date from host (persisted to IndexedDB)
+  // Guest: automatically apply incoming map ownership changes, gameDate, and round from host (persisted to IndexedDB)
   useEffect(() => {
     const sync = room?.mapSync;
     if (!activeRoomId || saved.role === "host" || !sync?.updatedAt) return;
@@ -435,12 +446,22 @@ export const MultiplayerOverlay = ({ countryName = "" }) => {
             mpLog("guest applied mapSync", { count: Object.keys(overrides).length });
           }
         }
-        if (sync.currentDate) {
+        const incomingDate = sync.gameDate || sync.currentDate || "";
+        const incomingRound = Number.isFinite(Number(sync.round)) && Number(sync.round) > 0 ? Math.trunc(Number(sync.round)) : null;
+        if (incomingDate || incomingRound) {
           const currentGame = getRuntimeValue("game") || (await readGameData());
-          if (currentGame && typeof currentGame === "object" && currentGame.currentDate !== sync.currentDate) {
-            const nextGame = { ...currentGame, currentDate: sync.currentDate };
-            await writeGameData(nextGame);
-            primeRuntimeValue("game", nextGame);
+          if (currentGame && typeof currentGame === "object") {
+            const dateChanged = incomingDate && currentGame.gameDate !== incomingDate;
+            const roundChanged = incomingRound && currentGame.round !== incomingRound;
+            if (dateChanged || roundChanged) {
+              const nextGame = {
+                ...currentGame,
+                ...(incomingDate ? { gameDate: incomingDate } : {}),
+                ...(incomingRound ? { round: incomingRound } : {}),
+              };
+              await writeGameData(nextGame);
+              primeRuntimeValue("game", nextGame);
+            }
           }
         }
       } catch (err) {
@@ -448,6 +469,30 @@ export const MultiplayerOverlay = ({ countryName = "" }) => {
       }
     })();
   }, [activeRoomId, saved.role, room?.mapSync, clientId]);
+
+  const executingTurnRef = React.useRef(false);
+  // Shared Turn Progression: when ALL accepted players press Advance Turn, HOST runs the AI turn using host's API key
+  useEffect(() => {
+    if (!activeRoomId || saved.role !== "host" || !room) return;
+    const playerIds = Object.keys(room.players || {});
+    const readyMap = room.turnReady || {};
+    const readyEntries = playerIds.map((id) => readyMap[id]).filter(Boolean);
+    if (playerIds.length < 2 || readyEntries.length < playerIds.length) {
+      executingTurnRef.current = false;
+      return;
+    }
+    if (executingTurnRef.current) return;
+    executingTurnRef.current = true;
+    const pick = readyEntries[0] || {};
+    (async () => {
+      await clearTurnReady(activeRoomId);
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(new CustomEvent("orbis:mp-execute-turn", {
+          detail: { days: Number(pick.days) || 1, mode: pick.mode || "jump" },
+        }));
+      }
+    })();
+  }, [activeRoomId, saved.role, room]);
 
   const syncedMsgIdsRef = React.useRef(new Set());
   // Both host & guest: inject incoming player messages straight into the game's REAL diplomacy inbox
@@ -493,7 +538,7 @@ export const MultiplayerOverlay = ({ countryName = "" }) => {
                   role: "leader",
                   speaker: senderCountry,
                   text: m.text,
-                  time: currentGame?.currentDate || "",
+                  time: currentGame?.gameDate || "",
                 },
               ],
             };
@@ -524,12 +569,15 @@ export const MultiplayerOverlay = ({ countryName = "" }) => {
     (async () => {
       try {
         const englishCountry = toEnglishCountryName(req.country) || req.country || "Turkey";
+        const hostDate = room?.mapSync?.gameDate || room?.mapSync?.currentDate || "";
+        const hostRound = Number.isFinite(Number(room?.mapSync?.round)) && Number(room.mapSync.round) > 0 ? Math.trunc(Number(room.mapSync.round)) : null;
         const gamePatch = {
           country: englishCountry,
-          ...(room?.mapSync?.currentDate ? { currentDate: room.mapSync.currentDate } : {}),
+          ...(hostDate ? { gameDate: hostDate } : {}),
+          ...(hostRound ? { round: hostRound } : {}),
         };
         const lib = getLibraryState();
-        mpLog("library state", { hasActiveGame: Boolean(lib?.activeGame), activeId: lib?.activeGame?.id, scenarioCount: lib?.scenarios?.length ?? 0, englishCountry });
+        mpLog("library state", { hasActiveGame: Boolean(lib?.activeGame), activeId: lib?.activeGame?.id, scenarioCount: lib?.scenarios?.length ?? 0, englishCountry, hostDate, hostRound });
         let targetGameId = lib?.activeGame?.id;
         if (!targetGameId) {
           const scenario = lib?.scenarios?.[0];
@@ -549,13 +597,18 @@ export const MultiplayerOverlay = ({ countryName = "" }) => {
             }
           }
         }
-        // Always enforce chosen country + host date in persisted game JSON (fixes existing saves defaulting to US)
+        // Always enforce chosen country + host gameDate/round in persisted game JSON (fixes 2016 vs 2023 & US default)
         try {
           const currentGame = (await readGameData()) || getRuntimeValue("game") || {};
-          const nextGame = { ...currentGame, country: englishCountry, ...(room?.mapSync?.currentDate ? { currentDate: room.mapSync.currentDate } : {}) };
+          const nextGame = {
+            ...currentGame,
+            country: englishCountry,
+            ...(hostDate ? { gameDate: hostDate } : {}),
+            ...(hostRound ? { round: hostRound } : {}),
+          };
           await writeGameData(nextGame);
           primeRuntimeValue("game", nextGame);
-          mpLog("writeGameData country", englishCountry);
+          mpLog("writeGameData synced", { englishCountry, hostDate, hostRound });
         } catch (err) {
           mpLog("writeGameData error", String(err?.message || err));
         }
@@ -606,11 +659,22 @@ export const MultiplayerOverlay = ({ countryName = "" }) => {
     ? Object.values(room.requests).filter((r) => r && r.status === "pending")
     : [];
 
+  const roomPlayerIds = Object.keys(room?.players || {});
+  const roomReadyMap = room?.turnReady || {};
+  const roomReadyCount = roomPlayerIds.filter((id) => Boolean(roomReadyMap[id])).length;
+  const turnReadyBanner = roomPlayerIds.length >= 2 && roomReadyCount > 0 && roomReadyCount < roomPlayerIds.length ? (
+    <div style={{ alignItems: "center", display: "flex", justifyContent: "center", left: "50%", pointerEvents: "none", position: "fixed", top: "4.6rem", transform: "translateX(-50%)", zIndex: 2147483060 }}>
+      <div style={{ background: "rgba(13,16,22,0.94)", border: "1px solid rgba(230,184,76,0.55)", borderRadius: "999px", color: "#f7ecd0", fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif', fontSize: "0.78rem", fontWeight: 700, padding: "0.42rem 0.95rem", boxShadow: "0 10px 28px rgba(0,0,0,0.45)", whiteSpace: "nowrap" }}>
+        Tur hazır: {roomReadyCount}/{roomPlayerIds.length} — arkadaşının da ilerleye basması gerekiyor
+      </div>
+    </div>
+  ) : null;
+
   // Guest opened ?room=XXXX link
   if (isGuestFromUrl && !isHost) {
     const status = myRequest?.status;
     if (status === "accepted") {
-      return null;
+      return turnReadyBanner;
     }
 
     const takenCountries = new Set(
@@ -789,11 +853,14 @@ export const MultiplayerOverlay = ({ countryName = "" }) => {
   }
 
   return (
-    <MultiplayerInvitePanel
-      open={inviteOpen}
-      onClose={() => setInviteOpen(false)}
-      countryName={countryName}
-    />
+    <>
+      {turnReadyBanner}
+      <MultiplayerInvitePanel
+        open={inviteOpen}
+        onClose={() => setInviteOpen(false)}
+        countryName={countryName}
+      />
+    </>
   );
 };
 
