@@ -88,6 +88,32 @@ code {
   --oh-hud-blur: none;
 }
 
+/* Modern frosted-white floating HUD controls */
+[data-oh-theme-hud] {
+  background: rgba(248, 250, 252, 0.92) !important;
+  background-color: rgba(248, 250, 252, 0.92) !important;
+  border-color: rgba(15, 23, 42, 0.12) !important;
+  color: #111827 !important;
+  box-shadow: 0 10px 26px rgba(15, 23, 42, 0.18), inset 0 1px 0 rgba(255, 255, 255, 0.9) !important;
+  backdrop-filter: blur(14px) saturate(1.2) !important;
+  -webkit-backdrop-filter: blur(14px) saturate(1.2) !important;
+  transition: transform 0.12s ease, background-color 0.15s ease, box-shadow 0.15s ease !important;
+}
+
+[data-oh-theme-hud]:active {
+  transform: scale(0.96);
+}
+
+[data-oh-theme-hud] svg,
+[data-oh-theme-hud] button,
+[data-oh-theme-hud] span {
+  color: #111827;
+}
+
+[data-oh-theme-hud] button:hover {
+  background-color: rgba(15, 23, 42, 0.06) !important;
+}
+
 .startup-shell {
   position: fixed;
   inset: 0;
