@@ -291,6 +291,56 @@ export const clearTurnReady = async (roomId) => {
   } catch { /* ignore */ }
 };
 
+export const ONLINE_TIMEOUT_MS = 25000;
+
+export const isPlayerOnline = (player, now = Date.now()) => {
+  const seen = Number(player?.lastSeen || player?.joinedAt || 0);
+  if (!Number.isFinite(seen) || seen <= 0) return false;
+  return now - seen <= ONLINE_TIMEOUT_MS;
+};
+
+export const updatePresence = async (roomId) => {
+  if (!roomId) return;
+  const clientId = getClientId();
+  try {
+    await fbFetch(roomPath(roomId, `players/${clientId}/lastSeen`), {
+      method: "PUT",
+      body: JSON.stringify(Date.now()),
+    });
+  } catch { /* ignore */ }
+};
+
+export const kickPlayer = async (roomId, playerId) => {
+  if (!roomId || !playerId) return;
+  await fbFetch(roomPath(roomId, `players/${playerId}`), { method: "DELETE" });
+  try {
+    await fbFetch(roomPath(roomId, `turnReady/${playerId}`), { method: "DELETE" });
+  } catch { /* ignore */ }
+};
+
+export const buildLiveCountryOptions = (regions = [], overrides = null, takenList = []) => {
+  const counts = new Map();
+  const safeOverrides = overrides && typeof overrides === "object" ? overrides : {};
+  for (const r of Array.isArray(regions) ? regions : []) {
+    const id = r?.id != null ? String(r.id) : "";
+    const rawOwner = id && safeOverrides[id] !== undefined
+      ? safeOverrides[id]
+      : (r?.owner ?? r?.gid0 ?? "");
+    const owner = String(rawOwner || "").trim();
+    if (!owner) continue;
+    counts.set(owner, (counts.get(owner) || 0) + 1);
+  }
+  const taken = Array.isArray(takenList) ? takenList.filter(Boolean) : [];
+  return [...counts.entries()]
+    .filter(([, count]) => count > 0)
+    .map(([code, regionCount]) => {
+      const name = toEnglishCountryName(code) || code;
+      const isTaken = taken.some((t) => countryNamesMatch(t, code) || countryNamesMatch(t, name));
+      return { code, name, regionCount, taken: isTaken };
+    })
+    .sort((a, b) => a.name.localeCompare(b.name));
+};
+
 export const closeRoom = async (roomId) => {
   if (!roomId) return;
   try {
@@ -304,14 +354,25 @@ export const subscribeRoom = (roomId, onUpdate, onError) => {
   let stopped = false;
   let pollTimer = null;
   let es = null;
+  let inFlight = false;
+  let lastSig = "";
 
   const pollOnce = async () => {
-    if (stopped) return;
+    if (stopped || inFlight) return;
+    inFlight = true;
     try {
       const data = await fetchRoom(roomId);
-      if (!stopped) onUpdate(data);
+      if (!stopped) {
+        const sig = JSON.stringify(data ?? null);
+        if (sig !== lastSig) {
+          lastSig = sig;
+          onUpdate(data);
+        }
+      }
     } catch (err) {
       if (!stopped && onError) onError(err);
+    } finally {
+      inFlight = false;
     }
   };
 

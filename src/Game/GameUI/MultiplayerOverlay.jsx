@@ -1,5 +1,6 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { Suspense, lazy, useEffect, useMemo, useState } from "react";
 import {
+  buildLiveCountryOptions,
   clearTurnReady,
   closeRoom,
   countryNamesMatch,
@@ -8,6 +9,8 @@ import {
   getRoomIdFromUrl,
   getSavedSession,
   getShareLink,
+  isPlayerOnline,
+  kickPlayer,
   parseMapSyncOverrides,
   publishMapSync,
   requestJoinRoom,
@@ -16,13 +19,17 @@ import {
   sendRoomMessage,
   subscribeRoom,
   toEnglishCountryName,
+  updatePresence,
 } from "../../runtime/multiplayer.js";
 import { getRuntimeValue, primeRuntimeValue, subscribeRuntime } from "../../runtime/runtimeStore.js";
 import { readChatsState, readGameData, readWorldState, writeChatsState, writeGameData, writeWorldState } from "../../runtime/gameState.js";
+import { loadRegionCatalog } from "../../runtime/assets.js";
 import { activateGame, createGame, getLibraryState, setOpenGameCountry } from "../../runtime/library.js";
 import { enterGame } from "../../runtime/gameEntry.js";
 import { closeMainMenu } from "./libraryBar.jsx";
 import { copyToClipboard } from "../../runtime/clipboard.js";
+
+const LazyCountryPickerMap = lazy(() => import("./CountryPickerMap.jsx"));
 
 const mpLogLines = [];
 const mpLog = (msg, extra) => {
@@ -227,12 +234,29 @@ export const MultiplayerInvitePanel = ({ open, onClose, scenarioName = "", count
                 Odadaki Oyuncular ({players.length})
               </div>
               <div style={{ display: "flex", flexDirection: "column", gap: "0.35rem", maxHeight: "140px", overflowY: "auto" }}>
-                {players.map((p) => (
-                  <div key={p.id} style={{ background: "rgba(255,255,255,0.05)", borderRadius: "8px", display: "flex", justifyContent: "space-between", fontSize: "0.82rem", padding: "0.45rem 0.65rem" }}>
-                    <span style={{ fontWeight: 700 }}>{p.name}</span>
-                    <span style={{ color: "#e6b84c", fontSize: "0.78rem" }}>{p.country}</span>
-                  </div>
-                ))}
+                {players.map((p) => {
+                  const online = isPlayerOnline(p);
+                  return (
+                    <div key={p.id} style={{ alignItems: "center", background: "rgba(255,255,255,0.05)", borderRadius: "8px", display: "flex", gap: "0.45rem", justifyContent: "space-between", fontSize: "0.82rem", padding: "0.45rem 0.65rem" }}>
+                      <span style={{ alignItems: "center", display: "flex", gap: "0.4rem", fontWeight: 700, minWidth: 0 }}>
+                        <span style={{ background: online ? "#4ade80" : "#6b7280", borderRadius: "50%", display: "inline-block", flexShrink: 0, height: "7px", width: "7px" }} title={online ? "Çevrimiçi" : "Çevrimdışı"} />
+                        <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{p.name}</span>
+                      </span>
+                      <span style={{ alignItems: "center", display: "flex", flexShrink: 0, gap: "0.45rem" }}>
+                        <span style={{ color: "#e6b84c", fontSize: "0.78rem" }}>{p.country}</span>
+                        {p.role !== "host" && (
+                          <button
+                            type="button"
+                            onClick={() => kickPlayer(roomId, p.id).catch(() => {})}
+                            style={{ background: "rgba(248,113,113,0.14)", border: "1px solid rgba(248,113,113,0.35)", borderRadius: "6px", color: "#fca5a5", cursor: "pointer", fontSize: "0.68rem", fontWeight: 700, padding: "0.18rem 0.45rem" }}
+                          >
+                            Çıkar
+                          </button>
+                        )}
+                      </span>
+                    </div>
+                  );
+                })}
               </div>
             </div>
 
@@ -359,8 +383,18 @@ export const MultiplayerOverlay = ({ countryName = "" }) => {
   const [guestSubmitted, setGuestSubmitted] = useState(false);
   const [inviteOpen, setInviteOpen] = useState(false);
   const [chatOpen, setChatOpen] = useState(false);
+  const [regionCatalog, setRegionCatalog] = useState([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+
+  useEffect(() => {
+    if (!activeRoomId || !isGuestFromUrl) return undefined;
+    let cancelled = false;
+    loadRegionCatalog()
+      .then((list) => { if (!cancelled && Array.isArray(list)) setRegionCatalog(list); })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, [activeRoomId, isGuestFromUrl]);
 
   const clientId = useMemo(() => getClientId(), []);
 
@@ -392,6 +426,13 @@ export const MultiplayerOverlay = ({ countryName = "" }) => {
     );
   }, [activeRoomId]);
 
+  useEffect(() => {
+    if (!activeRoomId) return undefined;
+    updatePresence(activeRoomId);
+    const hb = setInterval(() => updatePresence(activeRoomId), 10000);
+    return () => clearInterval(hb);
+  }, [activeRoomId]);
+
   const lastPushedRef = React.useRef("");
   const lastAppliedSyncRef = React.useRef(0);
 
@@ -419,10 +460,19 @@ export const MultiplayerOverlay = ({ countryName = "" }) => {
         mpLog("host push error", String(err?.message || err));
       }
     };
+    let pushTimer = null;
+    const schedulePush = (ws, gs) => {
+      if (pushTimer) clearTimeout(pushTimer);
+      pushTimer = setTimeout(() => {
+        pushTimer = null;
+        pushSnapshot(ws, gs);
+      }, 450);
+    };
     pushSnapshot();
-    const unsubWorld = subscribeRuntime("world", (ws) => { pushSnapshot(ws, null); });
-    const unsubGame = subscribeRuntime("game", (gs) => { pushSnapshot(null, gs); });
+    const unsubWorld = subscribeRuntime("world", (ws) => { schedulePush(ws, null); });
+    const unsubGame = subscribeRuntime("game", (gs) => { schedulePush(null, gs); });
     return () => {
+      if (pushTimer) clearTimeout(pushTimer);
       unsubWorld();
       unsubGame();
     };
@@ -662,11 +712,31 @@ export const MultiplayerOverlay = ({ countryName = "" }) => {
   const roomPlayerIds = Object.keys(room?.players || {});
   const roomReadyMap = room?.turnReady || {};
   const roomReadyCount = roomPlayerIds.filter((id) => Boolean(roomReadyMap[id])).length;
+  const offlineCount = roomPlayerIds.filter((id) => id !== clientId && !isPlayerOnline(room?.players?.[id])).length;
+  const handleHostForceTurn = async () => {
+    if (!isHost || !activeRoomId) return;
+    const firstReady = Object.values(roomReadyMap)[0] || {};
+    await clearTurnReady(activeRoomId);
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent("orbis:mp-execute-turn", {
+        detail: { days: Number(firstReady.days) || 1, mode: firstReady.mode || "jump" },
+      }));
+    }
+  };
   const turnReadyBanner = roomPlayerIds.length >= 2 && roomReadyCount > 0 && roomReadyCount < roomPlayerIds.length ? (
-    <div data-no-translate="" style={{ alignItems: "center", display: "flex", justifyContent: "center", left: "50%", pointerEvents: "none", position: "fixed", top: "4.6rem", transform: "translateX(-50%)", zIndex: 2147483060 }}>
-      <div style={{ background: "rgba(13,16,22,0.94)", border: "1px solid rgba(230,184,76,0.55)", borderRadius: "999px", color: "#f7ecd0", fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif', fontSize: "0.78rem", fontWeight: 700, padding: "0.42rem 0.95rem", boxShadow: "0 10px 28px rgba(0,0,0,0.45)", whiteSpace: "nowrap" }}>
-        {`Tur hazır: ${roomReadyCount}/${roomPlayerIds.length} — arkadaşının da ilerleye basması gerekiyor`}
+    <div data-no-translate="" style={{ alignItems: "center", display: "flex", gap: "0.45rem", justifyContent: "center", left: "50%", position: "fixed", top: "4.6rem", transform: "translateX(-50%)", zIndex: 2147483060 }}>
+      <div style={{ background: "rgba(13,16,22,0.94)", border: "1px solid rgba(230,184,76,0.55)", borderRadius: "999px", color: "#f7ecd0", fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif', fontSize: "0.76rem", fontWeight: 700, padding: "0.4rem 0.85rem", pointerEvents: "none", boxShadow: "0 10px 28px rgba(0,0,0,0.45)", whiteSpace: "nowrap" }}>
+        {`Tur hazır: ${roomReadyCount}/${roomPlayerIds.length}${offlineCount > 0 ? ` (${offlineCount} çevrimdışı)` : ""}`}
       </div>
+      {isHost && (
+        <button
+          type="button"
+          onClick={handleHostForceTurn}
+          style={{ background: "#e6b84c", border: "none", borderRadius: "999px", color: "#111318", cursor: "pointer", fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif', fontSize: "0.74rem", fontWeight: 800, padding: "0.4rem 0.82rem", boxShadow: "0 10px 24px rgba(0,0,0,0.4)", whiteSpace: "nowrap" }}
+        >
+          Zorla İlerlet
+        </button>
+      )}
     </div>
   ) : null;
 
@@ -720,12 +790,15 @@ export const MultiplayerOverlay = ({ countryName = "" }) => {
       window.location.reload();
     };
 
+    const isPickingOnMap = status !== "rejected" && !guestSubmitted && status !== "pending";
     return (
-      <div style={{ alignItems: "center", background: "rgba(7,9,13,0.82)", backdropFilter: "blur(8px)", display: "flex", inset: 0, justifyContent: "center", position: "fixed", zIndex: 2147483150 }}>
-        <div style={cardStyle}>
-          <div style={{ color: "#e6b84c", fontSize: "0.66rem", fontWeight: 800, letterSpacing: "0.2em", textTransform: "uppercase" }}>
-            ORBIS · ODA {activeRoomId}
-          </div>
+      <div style={{ alignItems: isPickingOnMap ? "stretch" : "center", background: isPickingOnMap ? "#0b1a2b" : "rgba(7,9,13,0.82)", backdropFilter: "blur(8px)", display: "flex", inset: 0, justifyContent: "center", position: "fixed", zIndex: 2147483150 }}>
+        <div style={isPickingOnMap ? { display: "flex", flexDirection: "column", height: "100%", width: "100%" } : cardStyle}>
+          {!isPickingOnMap && (
+            <div style={{ color: "#e6b84c", fontSize: "0.66rem", fontWeight: 800, letterSpacing: "0.2em", textTransform: "uppercase" }}>
+              ORBIS · ODA {activeRoomId}
+            </div>
+          )}
 
           {status === "rejected" ? (
             <>
@@ -750,60 +823,79 @@ export const MultiplayerOverlay = ({ countryName = "" }) => {
               <button type="button" onClick={handleLeave} style={btnGhost}>İptal</button>
             </>
           ) : (
-            <form onSubmit={handleJoin}>
-              <h3 style={{ fontSize: "1.15rem", fontWeight: 800, margin: "0.35rem 0 0.45rem" }}>
-                Odaya Katıl
-              </h3>
-              <p style={{ color: "rgba(244,245,247,0.68)", fontSize: "0.84rem", margin: "0 0 0.9rem" }}>
-                Oynamak istediğin ülkeyi/bölgeyi seç ve ev sahibine katılım isteği gönder.
-              </p>
-
-              <label style={{ color: "rgba(244,245,247,0.7)", display: "block", fontSize: "0.75rem", fontWeight: 700, marginBottom: "0.28rem" }}>
-                Adın
-              </label>
-              <input
-                type="text"
-                value={guestName}
-                onChange={(e) => setGuestName(e.target.value)}
-                placeholder="Örn: Ahmet"
-                style={{ ...inputStyle, marginBottom: "0.75rem" }}
-              />
-
-              <label style={{ color: "rgba(244,245,247,0.7)", display: "block", fontSize: "0.75rem", fontWeight: 700, marginBottom: "0.28rem" }}>
-                Talep Ettiğin Ülke / Bölge
-              </label>
-              <input
-                type="text"
-                list="orbis-region-list"
-                value={selectedCountry}
-                onChange={(e) => setSelectedCountry(e.target.value)}
-                placeholder="Ülke adı yaz veya seç…"
-                required
-                style={{ ...inputStyle, marginBottom: "0.95rem" }}
-              />
-              <datalist id="orbis-region-list">
-                {POPULAR_REGIONS.map((name) => (
-                  <option key={name} value={name} disabled={takenCountries.has(name.toLowerCase())}>
-                    {takenCountries.has(name.toLowerCase()) ? `${name} (DOLU)` : name}
-                  </option>
-                ))}
-              </datalist>
-
-              {isCountryTaken && (
-                <div style={{ background: "rgba(248,113,113,0.12)", border: "1px solid rgba(248,113,113,0.35)", borderRadius: "8px", color: "#fca5a5", fontSize: "0.78rem", fontWeight: 700, marginBottom: "0.75rem", padding: "0.45rem 0.65rem" }}>
-                  Bu ülke odada dolu! Lütfen başka bir ülke seçin.
+            <div style={{ display: "flex", flexDirection: "column", height: "100%", width: "100%" }}>
+              <div style={{ alignItems: "center", display: "flex", flexWrap: "wrap", gap: "0.5rem", justifyContent: "space-between", padding: "0.75rem 1rem", background: "#13161d", borderBottom: "1px solid rgba(255,255,255,0.1)" }}>
+                <div>
+                  <div style={{ color: "#e6b84c", fontSize: "0.64rem", fontWeight: 800, letterSpacing: "0.2em", textTransform: "uppercase" }}>
+                    ORBIS · ODA {activeRoomId}{room?.mapSync?.gameDate ? ` · ${room.mapSync.gameDate}` : ""}
+                  </div>
+                  <div style={{ color: "#f4f5f7", fontSize: "0.95rem", fontWeight: 800, marginTop: "0.1rem" }}>
+                    Güncel Oda Haritasından Ülke Seç
+                  </div>
                 </div>
-              )}
+                <button type="button" onClick={handleLeave} style={{ ...btnGhost, padding: "0.42rem 0.8rem", fontSize: "0.78rem" }}>Vazgeç</button>
+              </div>
 
-              {error && <div style={{ color: "#f87171", fontSize: "0.8rem", marginBottom: "0.75rem" }}>{error}</div>}
+              <div style={{ flex: 1, minHeight: 0, position: "relative", background: "#0b1a2b" }}>
+                <Suspense fallback={
+                  <div style={{ alignItems: "center", color: "rgba(244,245,247,0.7)", display: "flex", height: "100%", justifyContent: "center", fontSize: "0.9rem" }}>
+                    Odanın güncel haritası yükleniyor…
+                  </div>
+                }>
+                  <LazyCountryPickerMap
+                    countryOptions={buildLiveCountryOptions(regionCatalog, parseMapSyncOverrides(room?.mapSync), [...takenCountries]).filter((c) => !c.taken)}
+                    ownerOverrides={parseMapSyncOverrides(room?.mapSync)}
+                    selectionMode="country"
+                    regionMapHeight="auto"
+                    onPickCountry={(code) => {
+                      const english = toEnglishCountryName(code) || code;
+                      setSelectedCountry(english);
+                      setError("");
+                    }}
+                  />
+                </Suspense>
+              </div>
 
-              <div style={{ display: "flex", gap: "0.55rem", justifyContent: "flex-end" }}>
-                <button type="button" onClick={handleLeave} style={btnGhost}>Vazgeç</button>
-                <button type="submit" disabled={busy || isCountryTaken} style={{ ...btnPrimary, opacity: busy || isCountryTaken ? 0.5 : 1 }}>
+              <form
+                onSubmit={handleJoin}
+                style={{
+                  alignItems: "center",
+                  background: "#13161d",
+                  borderTop: "2px solid #e6b84c",
+                  display: "flex",
+                  flexWrap: "wrap",
+                  gap: "0.55rem",
+                  justifyContent: "space-between",
+                  padding: "0.75rem 1rem",
+                }}
+              >
+                <input
+                  type="text"
+                  value={guestName}
+                  onChange={(e) => setGuestName(e.target.value)}
+                  placeholder="Adın (Örn: Ahmet)"
+                  style={{ ...inputStyle, flex: "1 1 130px", fontSize: "0.84rem", padding: "0.55rem 0.75rem" }}
+                />
+                <div style={{ alignItems: "center", background: "rgba(255,255,255,0.06)", border: "1px solid rgba(255,255,255,0.14)", borderRadius: "10px", display: "flex", flex: "1 1 150px", gap: "0.4rem", padding: "0.55rem 0.75rem", fontSize: "0.84rem" }}>
+                  <span style={{ color: "rgba(244,245,247,0.55)", fontSize: "0.74rem" }}>Seçili:</span>
+                  <strong style={{ color: isCountryTaken ? "#fca5a5" : "#e6b84c", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                    {selectedCountry || "Haritadan dokun"}
+                  </strong>
+                </div>
+                <button
+                  type="submit"
+                  disabled={busy || !selectedCountry.trim() || isCountryTaken}
+                  style={{ ...btnPrimary, flex: "0 0 auto", opacity: busy || !selectedCountry.trim() || isCountryTaken ? 0.5 : 1, padding: "0.6rem 1.05rem" }}
+                >
                   {busy ? "Gönderiliyor…" : "İstek Gönder"}
                 </button>
-              </div>
-            </form>
+                {(isCountryTaken || error) && (
+                  <div style={{ color: "#fca5a5", fontSize: "0.76rem", fontWeight: 700, width: "100%" }}>
+                    {isCountryTaken ? "Bu ülke odada dolu! Haritadan başka bir ülke seçin." : error}
+                  </div>
+                )}
+              </form>
+            </div>
           )}
         </div>
       </div>
