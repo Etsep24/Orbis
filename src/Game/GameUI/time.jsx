@@ -3965,6 +3965,7 @@ const DateWidget = ({
         />
 
         <div
+        data-oh-theme-hud=""
         style={{
             ...widgetSurface,
             ...dockStyle,

@@ -9,8 +9,8 @@ body,
 body {
   overflow: hidden;
   overscroll-behavior: none;
-  background: #f4f6f9;
-  color: #0f172a;
+  background: #131315;
+  color: #f6f6f7;
   font-family: "Segoe UI", sans-serif;
 }
 
@@ -41,41 +41,41 @@ code {
 }
 
 /* -------------------------------------------------------------------------
-   HUD glass surface tokens (modern frosted white light theme). Every fixed
-   HUD surface — the menu button and game menu, the bottom toolbar, the date
-   widget, the search field, the polity badge, the top session pill — reads
-   its finish from here, so they stay one cohesive material.
+   HUD glass surface tokens: frosted-white floating controls over the map,
+   with crisp dark slate ink (#0f172a). Full-screen panels (Main Menu,
+   Library, Workshop, Settings) stay flat dark grey so every white label
+   and control stays 100% readable.
    ------------------------------------------------------------------------- */
 :root {
-  --oh-hud-bg: rgba(248, 250, 252, 0.92);
+  --oh-hud-bg: rgba(248, 250, 252, 0.94);
   --oh-hud-bg-strong: rgba(255, 255, 255, 0.96);
   --oh-hud-bg-soft: rgba(241, 245, 249, 0.9);
-  --oh-hud-border: rgba(15, 23, 42, 0.12);
-  --oh-hud-border-strong: rgba(15, 23, 42, 0.22);
+  --oh-hud-border: rgba(15, 23, 42, 0.14);
+  --oh-hud-border-strong: rgba(15, 23, 42, 0.24);
   --oh-hud-text: #0f172a;
-  --oh-hud-muted: rgba(15, 23, 42, 0.68);
-  --oh-hud-faint: rgba(15, 23, 42, 0.45);
-  --oh-ui-glass-pill: rgba(248, 250, 252, 0.92);
+  --oh-hud-muted: rgba(15, 23, 42, 0.72);
+  --oh-hud-faint: rgba(15, 23, 42, 0.5);
+  --oh-ui-glass-pill: rgba(248, 250, 252, 0.94);
   --oh-ui-glass-active: rgba(226, 232, 240, 0.96);
   --oh-ui-glass-active-line: rgba(15, 23, 42, 0.24);
   --oh-hud-blue: #2563eb;
-  --oh-hud-blue-soft: rgba(37, 99, 235, 0.12);
+  --oh-hud-blue-soft: rgba(37, 99, 235, 0.14);
   --oh-hud-amber: #d97706;
   --oh-hud-amber-hover: #b45309;
   --oh-hud-red: #dc2626;
   --oh-hud-radius: 16px;
-  /* Modern light flat surfaces for main menu, library, workshop, and settings. */
-  --oh-grey-bg: #f4f6f9;
-  --oh-grey-surface: #ffffff;
-  --oh-grey-raised: #f8fafc;
-  --oh-grey-selected: #e2e8f0;
-  --oh-grey-border: rgba(15, 23, 42, 0.12);
-  --oh-grey-border-strong: rgba(15, 23, 42, 0.24);
-  --oh-grey-text: #0f172a;
-  --oh-grey-muted: rgba(15, 23, 42, 0.66);
-  --oh-grey-faint: rgba(15, 23, 42, 0.42);
-  --oh-hud-shadow: 0 18px 46px rgba(15, 23, 42, 0.18), inset 0 1px 0 rgba(255, 255, 255, 0.9);
-  --oh-hud-shadow-soft: 0 10px 26px rgba(15, 23, 42, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.9);
+  /* Flat dark surfaces for full-screen menus and panels — keeps all text legible. */
+  --oh-grey-bg: #131315;
+  --oh-grey-surface: #1b1b1e;
+  --oh-grey-raised: #232327;
+  --oh-grey-selected: #0e0e10;
+  --oh-grey-border: rgba(255, 255, 255, 0.1);
+  --oh-grey-border-strong: rgba(255, 255, 255, 0.22);
+  --oh-grey-text: #e7e7ea;
+  --oh-grey-muted: rgba(231, 231, 234, 0.6);
+  --oh-grey-faint: rgba(231, 231, 234, 0.38);
+  --oh-hud-shadow: 0 20px 56px rgba(0, 0, 0, 0.34), inset 0 1px 0 rgba(255,255,255,0.12), inset 0 -1px 0 rgba(255,255,255,0.03);
+  --oh-hud-shadow-soft: 0 10px 26px rgba(15, 23, 42, 0.18), inset 0 1px 0 rgba(255, 255, 255, 0.9);
   --oh-hud-glass: blur(14px) saturate(1.18);
   --oh-hud-blur: var(--oh-hud-glass);
 }
@@ -85,13 +85,13 @@ code {
   --oh-hud-blur: none;
 }
 
-/* Modern frosted-white floating HUD controls */
+/* Modern frosted-white floating HUD controls with guaranteed dark contrast */
 [data-oh-theme-hud] {
-  background: rgba(248, 250, 252, 0.92) !important;
-  background-color: rgba(248, 250, 252, 0.92) !important;
-  border-color: rgba(15, 23, 42, 0.12) !important;
-  color: #111827 !important;
-  box-shadow: 0 10px 26px rgba(15, 23, 42, 0.18), inset 0 1px 0 rgba(255, 255, 255, 0.9) !important;
+  background: rgba(248, 250, 252, 0.94) !important;
+  background-color: rgba(248, 250, 252, 0.94) !important;
+  border-color: rgba(15, 23, 42, 0.14) !important;
+  color: #0f172a !important;
+  box-shadow: 0 10px 26px rgba(15, 23, 42, 0.2), inset 0 1px 0 rgba(255, 255, 255, 0.95) !important;
   backdrop-filter: blur(14px) saturate(1.2) !important;
   -webkit-backdrop-filter: blur(14px) saturate(1.2) !important;
   transition: transform 0.12s ease, background-color 0.15s ease, box-shadow 0.15s ease !important;
@@ -101,14 +101,21 @@ code {
   transform: scale(0.96);
 }
 
-[data-oh-theme-hud] svg,
+[data-oh-theme-hud],
 [data-oh-theme-hud] button,
-[data-oh-theme-hud] span {
-  color: #111827;
+[data-oh-theme-hud] span,
+[data-oh-theme-hud] div,
+[data-oh-theme-hud] strong {
+  color: #0f172a !important;
+}
+
+[data-oh-theme-hud] svg {
+  color: #0f172a !important;
+  stroke: #0f172a !important;
 }
 
 [data-oh-theme-hud] button:hover {
-  background-color: rgba(15, 23, 42, 0.06) !important;
+  background-color: rgba(15, 23, 42, 0.07) !important;
 }
 
 .startup-shell {

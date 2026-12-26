@@ -394,7 +394,7 @@ const Search = memo(({ mapRef, besideWarRoom = false }) => {
         backdropFilter: "var(--oh-hud-blur)",
         border: "1px solid var(--oh-hud-border)",
         boxShadow: "var(--oh-hud-shadow-soft)",
-        color: "white",
+        color: "#0f172a",
         fontFamily: "sans-serif",
       }}
       onClick={!expanded ? () => {
