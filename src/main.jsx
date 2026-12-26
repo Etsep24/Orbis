@@ -37,7 +37,23 @@ const registerServiceWorker = () => {
     }
 };
 
+const installSafeDomPatch = () => {
+    if (typeof Node !== "function" || !Node.prototype || Node.prototype.__orbisPatched) return;
+    Node.prototype.__orbisPatched = true;
+    const origRemoveChild = Node.prototype.removeChild;
+    Node.prototype.removeChild = function removeChildSafe(child) {
+        if (child && child.parentNode !== this) return child;
+        return origRemoveChild.call(this, child);
+    };
+    const origInsertBefore = Node.prototype.insertBefore;
+    Node.prototype.insertBefore = function insertBeforeSafe(newNode, refNode) {
+        if (refNode && refNode.parentNode !== this) return newNode;
+        return origInsertBefore.call(this, newNode, refNode);
+    };
+};
+
 const mount = () => {
+    installSafeDomPatch();
     // Before the first render: every panel sizes itself from the visible height
     // (runtime/mobileUi.js), which on a phone is not 100vh.
     installAppHeight();

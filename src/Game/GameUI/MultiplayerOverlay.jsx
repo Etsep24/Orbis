@@ -663,9 +663,9 @@ export const MultiplayerOverlay = ({ countryName = "" }) => {
   const roomReadyMap = room?.turnReady || {};
   const roomReadyCount = roomPlayerIds.filter((id) => Boolean(roomReadyMap[id])).length;
   const turnReadyBanner = roomPlayerIds.length >= 2 && roomReadyCount > 0 && roomReadyCount < roomPlayerIds.length ? (
-    <div style={{ alignItems: "center", display: "flex", justifyContent: "center", left: "50%", pointerEvents: "none", position: "fixed", top: "4.6rem", transform: "translateX(-50%)", zIndex: 2147483060 }}>
+    <div data-no-translate="" style={{ alignItems: "center", display: "flex", justifyContent: "center", left: "50%", pointerEvents: "none", position: "fixed", top: "4.6rem", transform: "translateX(-50%)", zIndex: 2147483060 }}>
       <div style={{ background: "rgba(13,16,22,0.94)", border: "1px solid rgba(230,184,76,0.55)", borderRadius: "999px", color: "#f7ecd0", fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif', fontSize: "0.78rem", fontWeight: 700, padding: "0.42rem 0.95rem", boxShadow: "0 10px 28px rgba(0,0,0,0.45)", whiteSpace: "nowrap" }}>
-        Tur hazır: {roomReadyCount}/{roomPlayerIds.length} — arkadaşının da ilerleye basması gerekiyor
+        {`Tur hazır: ${roomReadyCount}/${roomPlayerIds.length} — arkadaşının da ilerleye basması gerekiyor`}
       </div>
     </div>
   ) : null;
