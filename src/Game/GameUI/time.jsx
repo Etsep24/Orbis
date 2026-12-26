@@ -209,11 +209,11 @@ const ChevronDownIcon = () => (
 );
 
 const panelSurface = {
-    backgroundColor: "var(--oh-ui-overlay, var(--oh-hud-bg-strong))",
+    backgroundColor: "var(--oh-ui-overlay, rgba(20, 22, 28, 0.94))",
     backdropFilter: "var(--oh-hud-blur)",
-    border: "1px solid var(--oh-ui-line, var(--oh-hud-border))",
+    border: "1px solid var(--oh-ui-line, rgba(255, 255, 255, 0.14))",
     borderRadius: "18px",
-    boxShadow: "var(--oh-hud-shadow)",
+    boxShadow: "0 20px 56px rgba(0, 0, 0, 0.45)",
     color: "white",
     fontFamily: "sans-serif",
     overflow: "hidden",
@@ -232,7 +232,7 @@ const widgetSurface = {
     border: "1px solid var(--oh-hud-border)",
     borderRadius: "14px",
     boxShadow: "var(--oh-hud-shadow-soft)",
-    color: "white",
+    color: "var(--oh-hud-text, #111827)",
     display: "flex",
     fontFamily: "sans-serif",
     gap: "0.25rem",
@@ -249,7 +249,7 @@ const buttonStyle = {
     background: "none",
     border: "none",
     borderRadius: "6px",
-    color: "rgba(255,255,255,0.7)",
+    color: "var(--oh-hud-muted, rgba(17,24,39,0.72))",
     cursor: "pointer",
     display: "flex",
     flexShrink: 0,

@@ -52,19 +52,22 @@ code {
    the screen has nothing to be translucent over.
    ------------------------------------------------------------------------- */
 :root {
-  --oh-hud-bg: rgba(18, 18, 20, 0.52);
-  --oh-hud-bg-strong: rgba(17, 17, 19, 0.66);
-  --oh-hud-bg-soft: rgba(34, 34, 38, 0.46);
-  --oh-hud-border: rgba(236, 236, 238, 0.17);
-  --oh-hud-border-strong: rgba(240, 240, 242, 0.29);
-  --oh-hud-text: #f8f8f9;
-  --oh-hud-muted: rgba(233, 233, 236, 0.64);
-  --oh-hud-faint: rgba(233, 233, 236, 0.38);
-  --oh-hud-blue: #4b91ff;
-  --oh-hud-blue-soft: rgba(75, 145, 255, 0.16);
-  --oh-hud-amber: #f5bd4f;
-  --oh-hud-amber-hover: #ffd06d;
-  --oh-hud-red: #ef4444;
+  --oh-hud-bg: rgba(248, 250, 252, 0.92);
+  --oh-hud-bg-strong: rgba(248, 250, 252, 0.95);
+  --oh-hud-bg-soft: rgba(241, 245, 249, 0.88);
+  --oh-hud-border: rgba(15, 23, 42, 0.13);
+  --oh-hud-border-strong: rgba(15, 23, 42, 0.22);
+  --oh-hud-text: #111827;
+  --oh-hud-muted: rgba(17, 24, 39, 0.68);
+  --oh-hud-faint: rgba(17, 24, 39, 0.44);
+  --oh-ui-glass-pill: rgba(248, 250, 252, 0.92);
+  --oh-ui-glass-active: rgba(226, 232, 240, 0.95);
+  --oh-ui-glass-active-line: rgba(15, 23, 42, 0.24);
+  --oh-hud-blue: #2563eb;
+  --oh-hud-blue-soft: rgba(37, 99, 235, 0.14);
+  --oh-hud-amber: #d97706;
+  --oh-hud-amber-hover: #b45309;
+  --oh-hud-red: #dc2626;
   --oh-hud-radius: 16px;
   /* The flat surfaces. Selected reads DARKER than its neighbours, not brighter:
      nothing in this app glows to say it is chosen. */
